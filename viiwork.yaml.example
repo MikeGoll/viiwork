@@ -153,7 +153,7 @@ models:
   # refuses to start unless the file agrees with this entry:
   #   "model_name" or "aliases" includes `name`,
   #   --max-context in "args" equals `context`,
-  #   "parallel" is absent or 1,
+  #   "parallel" equals `parallel` (absent is 1),
   #   "lazy_load", "idle_unload_s" and "api_key" are off.
   # Leave "layer_split" out and Strata splits the layers across the cards.
   # The JSON is read when a backend launches. After editing it, `viiwork down`
@@ -172,11 +172,11 @@ models:
   #   startup_timeout: 45m
   #   env: {STRATA_ARENA_MMAP: "1"}   # needs --pcie-frac 0 in the JSON's args
   #   strata:
-  #     dir: /opt/strata       # the Strata checkout; required, absolute (gfx906 image)
-  #     python: python3        # default
-  #     # The CUDA image (Strata 0.2) has another layout: dir /opt/strata/terminal,
-  #     # python /opt/strata/terminal/python/bin/python3, and the JSON's exe, cwd and
-  #     # lib_dirs move too (docs/models.md#strata-one-moe-family-across-several-cards).
+  #     dir: /opt/strata/terminal  # where serve/ is; required, absolute (both images since Strata 0.2.16)
+  #     python: python3        # default (gfx906 image)
+  #     # The CUDA image brings its own Python, /opt/strata/terminal/python/bin/python3,
+  #     # and the JSON's exe and lib_dirs differ too
+  #     # (docs/models.md#strata-one-moe-family-across-several-cards).
   #     warmup: 30s            # default; the wait between loaded and the first request (0s: none)
   #     # Session sharing (docs/models.md#sharing-sessions-between-hosts-kv_share):
   #     # after a session's turn the conversation is saved and sent, as a delta,
@@ -222,6 +222,16 @@ power:
 #   factory-a: [100.64.0.10]
 #   batch-b:   [100.64.0.20, 198.51.100.0/24]
 # clients_reload: true     # apply a changed clients section on reload
+
+# Electricity cost (docs/power-and-energy.md). Needs ENTSOE_API_KEY.
+# cost:
+#   bidding_zone: 10YFI-1--------U   # ENTSO-E area code
+#   timezone: Europe/Helsinki
+#   transfer:
+#     winter: {peak_cents_kwh: 4.0, offpeak_cents_kwh: 2.5}
+#     summer: {flat_cents_kwh: 2.5}
+#   electricity_tax_cents_kwh: 2.8
+#   vat_percent: 25.5
 
 # Rolling updates (docs/releases.md). Off unless enabled.
 # update:
