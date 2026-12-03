@@ -8,11 +8,7 @@ health ladders, respawns, routing, the mesh — belongs to the node and is alrea
 written. If you find yourself implementing any of it, stop and read
 "What the node already does" below.
 
-> **Status.** This documents the engine API **as of v2.1.0**, and as of
-> 2026-09-13 it is the API that exists: every declaration below was re-verified
-> against the code on the `v2.1` branch after it was built. If you are working
-> from a checkout that predates it, read "Writing against this before it ships"
-> at the end.
+> **Status.** Kept current with the code.
 >
 > This document is the contract you write against. The design rationale behind
 > each rule — why it is this way, and what went wrong when it was not — is kept
@@ -40,7 +36,8 @@ _ "github.com/janit/viiwork/v2/internal/engine/<name>" // <name>
 Everything that needs to know the engines imports that package: the node
 (`internal/node`), `viiwork-accept` (which validates a config file before the
 node that will run it starts, so an engine it cannot see is an engine it
-reports as unknown) and the acceptance tests. None of them lists engines itself.
+reports as unknown), the setup wizard's renderer (`internal/setup/render`) and
+the acceptance tests. None of them lists engines itself.
 
 **That is the entire footprint.** Nothing in `internal/config`,
 `internal/supervisor`, `internal/node`, `internal/route` or `internal/proxy`
@@ -50,8 +47,7 @@ around it.
 
 ## The API
 
-Everything you compile against. Copy these declarations into a stub if you are
-working before v2.1.0 lands.
+Everything you compile against.
 
 ### `internal/engine`
 
@@ -78,6 +74,7 @@ type Spec struct {
     Parallel int         // sequences this backend admits, always >= 1
     Backends int         // backends this model runs on this node, always >= 1
     Args     []string    // models[].args, the operator's own flags
+    Env      map[string]string // models[].env, appended after Command.Env
     Options  yaml.Node   // this model's engine block, or a zero Node
 }
 
@@ -263,6 +260,26 @@ type SessionSharer interface {
 type SessionHolder interface {
     SessionHeld(ctx context.Context, addr, session string, n int64, hash uint64) (int64, error)
 }
+
+// SlotAddressed is implemented by an engine whose requests can name the
+// slot that runs them.
+type SlotAddressed interface {
+    SlotField(s Spec) string
+}
+
+// SlotSharer is implemented by an engine that saves and restores a
+// conversation by slot index rather than by session.
+type SlotSharer interface {
+    SessionShare(s Spec) (cfg SessionShareConfig, ok bool)
+    SaveSlot(ctx context.Context, addr string, slot int, name string) error
+    RestoreSlot(ctx context.Context, addr string, slot int, name string) error
+}
+
+// ModelFingerprinter is a SlotSharer whose model fingerprint is the weights
+// file a backend was launched with.
+type ModelFingerprinter interface {
+    ModelFingerprint(path string) (uint64, error)
+}
 ```
 
 `ReasoningSeparator` decides what a client sees when it streams without
@@ -293,11 +310,41 @@ the node must be able to read and write at the same path.
 backend once, but an engine's cache evicts on its own, so when a session comes
 back with the replica it was already given, the node asks `SessionHeld` how
 many tokens the backend still holds of the conversation that starts with the
-replica's own token ids (their count and FNV-1a 64 hash; a session's latest
-branch on that backend may be another one after a compaction elsewhere), and
+replica's resume point: the token ids of its deepest checkpoint (their count
+and FNV-1a 64 hash; a session's latest branch on that backend may be another
+one after a compaction elsewhere), and
 imports again if that is fewer than the replica's. An error means "cannot say", and the node
 then trusts its record of the import, which is all an engine without the
 method gets.
+
+`SlotAddressed` hands slot choice to the node. With a non-empty `SlotField`
+for a backend's Spec, the node keeps a record of that backend's slots, claims
+one for every request it sends there (the session's own slot first, then an
+empty one, then one no recent session holds, then the least recently used)
+and splices the slot index into the body under that field, overriding any
+the client sent. The node must be the backend's only client and every
+request must name its slot, or the record is wrong; an engine that would
+defer a request naming a busy slot is fine, because the node only names free
+ones. Return "" for a model that has no use for it: its bodies are then not
+touched. llama.cpp declares it for a kv_share model, since it saves and
+restores by slot index and reports in no response which slot served it.
+
+`SlotSharer` is kv_share for an engine that saves and restores by slot index
+(llama.cpp) rather than by session. Declare `SlotAddressed` for the same
+models: the node then knows which slot holds a session, saves that slot after
+the session's turn (`SaveSlot`) and, before a turn of a session whose
+replica it holds, restores the replica into the slot the request was given
+(`RestoreSlot`), which replaces what the slot held. A restore needs no
+`SessionHolder`: the node's own slot record says whether the slot still holds
+the session. If the engine's files carry no fingerprint it checks, fill
+`SessionShareConfig.Model` and `Config`: the node stamps them on every
+replica it sends and restores only replicas whose stamp equals its own, so a
+member serving another file of the same shape never resumes from one.
+Declare `ModelFingerprinter` when `Model` comes from the weights file: a
+model with a `source` has no path until a backend fetched it, so the node
+fingerprints the file each backend actually runs. Read
+your block's `kv_share:` keys into `engine.KVShareOptions` (inline in the
+engine's own struct) so they mean the same for every engine.
 
 `UsageReporter` is what lets a host earn a performance score. A sample needs
 the prompt's uncached token count, so viiwork asks the engine for usage

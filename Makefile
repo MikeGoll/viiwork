@@ -52,7 +52,7 @@ test:
 		go test ./... -v && $(MAKE) --no-print-directory vet-cross; \
 	else \
 		echo "go not found on host, running tests in container (--cpus=$(TEST_CPUS))..."; \
-		docker run --rm --cpus=$(TEST_CPUS) -v $(CURDIR):/src -w /src -e GOFLAGS=-buildvcs=false golang:1.27.2 \
+		docker run --rm --cpus=$(TEST_CPUS) -v $(CURDIR):/src -w /src -e GOFLAGS=-buildvcs=false golang:1.27.4 \
 			sh -c 'go test ./... -v && GOOS=linux GOARCH=amd64 go vet ./... && GOOS=darwin GOARCH=arm64 go vet ./...'; \
 	fi
 
@@ -107,7 +107,13 @@ docker-freetoken:
 docker-strata:
 	docker build --build-arg VERSION=$(VERSION) -f docker/Dockerfile.strata -t viiwork-strata .
 
-# On upstream's ready-made image at the pin (STRATA_CUDA_IMAGE).
+# For a Strata release upstream publishes no CUDA image of: makes the one the
+# next target sits on (STRATA_CUDA_IMAGE) from upstream's tooling and signed
+# engine package at the pin. Needs the internet.
+docker-strata-cuda-base:
+	scripts/build-strata-cuda-base.sh
+
+# On STRATA_CUDA_IMAGE: upstream's, pulled by digest, or docker-strata-cuda-base's.
 docker-strata-cuda:
 	docker build --build-arg VERSION=$(VERSION) -f docker/Dockerfile.strata-cuda -t viiwork-strata-cuda .
 

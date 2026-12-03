@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/janit/viiwork/v2/internal/activity"
@@ -378,7 +379,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, d *dispatch) 
 			httpjson.Error(w, http.StatusServiceUnavailable, meshapi.ErrTypeUnavailable, fmt.Sprintf("model %q is not served here", d.model))
 			return
 		}
-		h.writeAcquireError(w, err, d.model, d.host)
+		h.writeAcquireError(w, r, err, d)
 		return
 	}
 	var (
@@ -432,7 +433,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, d *dispatch) 
 			if t.Local {
 				h.d.Counters.Add(d.model, tokens)
 				h.recordPerf(d.model, res, d.capture)
-				h.afterSessionTurn(r, d, res, lease.Backend(), session)
+				h.afterSessionTurn(r, d, res, lease, session)
 			}
 			if res.Truncated {
 				// The headers are out, so the status cannot say it failed; a
@@ -490,7 +491,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, d *dispatch) 
 		queued += waited
 		if err != nil {
 			h.endUnserved(d, label)
-			h.writeAcquireError(w, err, d.model, d.host)
+			h.writeAcquireError(w, r, err, d)
 			return
 		}
 		final = true
@@ -524,8 +525,8 @@ func (h *Handler) localBodyFor(d *dispatch) ([]byte, bool) {
 // the prompt's length, which decides whether the conversation is worth
 // replicating. Only a whole 200: a cut or failed turn leaves the engine's
 // state where the next turn will not resume from it.
-func (h *Handler) afterSessionTurn(r *http.Request, d *dispatch, res execResult, b route.LocalBackend, key uint64) {
-	if h.d.Sessions == nil || key == 0 || res.Status != http.StatusOK || res.Aborted || res.Truncated || b == nil {
+func (h *Handler) afterSessionTurn(r *http.Request, d *dispatch, res execResult, lease *route.Lease, key uint64) {
+	if h.d.Sessions == nil || key == 0 || res.Status != http.StatusOK || res.Aborted || res.Truncated || lease.Backend() == nil {
 		return
 	}
 	u, ok := promptUsageFromEvent(res.StrippedUsage)
@@ -535,7 +536,7 @@ func (h *Handler) afterSessionTurn(r *http.Request, d *dispatch, res execResult,
 	if !ok {
 		return
 	}
-	h.d.Sessions.AfterLocal(d.model, sessionHeader(r), key, b, u.Prompt)
+	h.d.Sessions.AfterLocal(d.model, sessionHeader(r), key, sessionBackend(lease), u.Prompt)
 }
 
 // recordPerf records one local serve's service TTFT (spec §1): only a 200
@@ -601,14 +602,22 @@ func (h *Handler) attempt(w http.ResponseWriter, r *http.Request, lease *route.L
 		if h.d.Sessions != nil {
 			// Inside the lease and on the client's clock: a spilled turn
 			// waits for its replica's import, which its prefill then saves.
-			if raw := sessionHeader(r); raw != "" {
-				h.d.Sessions.BeforeLocal(r.Context(), d.model, raw, sessionKey(r), lease.Backend())
+			// A request without a session still goes in when its slot
+			// held a session's conversation, which must be saved first.
+			if raw := sessionHeader(r); raw != "" || displacesSession(lease) {
+				h.d.Sessions.BeforeLocal(r.Context(), d.model, raw, sessionKey(r), sessionBackend(lease))
 			}
 		}
 		// After the import: a spilled turn has few uncached tokens, and
 		// counting its import as time to first token would raise this
 		// node's published overhead, sending traffic away from the host
 		// that holds the replicas. Import cost is published on its own.
+		// A slot-addressed backend runs the request in the slot the lease
+		// claimed, so the node knows which slot holds which session. Per
+		// attempt: a retry may land on another backend or slot.
+		if c, ok := lease.Slot(); ok {
+			body = withSlot(body, c.Field, c.Index)
+		}
 		granted := time.Now()
 		separate := h.d.SeparateReasoning != nil && h.d.SeparateReasoning(d.model)
 		res = serveLocal(w, r, body, lease.Backend(), d.model, h.d.Self, d.thinkDisabled, strip, separate)
@@ -666,8 +675,14 @@ func (h *Handler) endUnserved(d *dispatch, label string) {
 	h.d.Activity.EmitRequestTask(d.rid, -1, d.taskID, "%s", meshapi.RequestDone(d.model, label, time.Since(d.start).Round(time.Millisecond)))
 }
 
-func (h *Handler) writeAcquireError(w http.ResponseWriter, err error, model, host string) {
+func (h *Handler) writeAcquireError(w http.ResponseWriter, r *http.Request, err error, d *dispatch) {
+	model, host := d.model, d.host
+	var me *route.ModalityError
 	switch {
+	case errors.As(err, &me):
+		// A refusal, not "busy" and not "missing": the model exists and will
+		// never take this request, so a client must not retry it here.
+		httpjson.ErrorCode(w, http.StatusBadRequest, errTypeInvalidRequest, meshapi.ErrCodeModelModality, modalityMessage(me, d.alias, r.URL.Path))
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		// The client is gone; there is no one to answer.
 	case errors.Is(err, route.ErrModelNotFound):
@@ -691,6 +706,31 @@ func (h *Handler) writeAcquireError(w http.ResponseWriter, err error, model, hos
 		log.Printf("proxy: routing %q: %v", model, err)
 		httpjson.Error(w, http.StatusInternalServerError, errTypeServer, "routing failed")
 	}
+}
+
+// modalityMessage is the 400's text for a model served only with another
+// modality, e.g. `model "haru-4b" is voice-only (modality voice): it does not
+// accept /v1/chat/completions; it is served by node(s) sloth-voice — open a
+// session there`. An alias is named first, since that is what the client
+// asked for.
+func modalityMessage(me *route.ModalityError, alias, path string) string {
+	var b strings.Builder
+	if alias != "" {
+		fmt.Fprintf(&b, "alias %q targets ", alias)
+	}
+	fmt.Fprintf(&b, "model %q is %s-only (modality %s): it does not accept %s; ", me.Model, me.Modality, me.Modality, path)
+	if me.Host != "" {
+		fmt.Fprintf(&b, "host %q serves it as %s", me.Host, me.Modality)
+	} else {
+		fmt.Fprintf(&b, "it is served by node(s) %s", strings.Join(me.Nodes, ", "))
+	}
+	switch me.Modality {
+	case meshapi.ModalityVoice:
+		b.WriteString(" — open a session there")
+	case meshapi.ModalityImage:
+		b.WriteString(" — send image requests there")
+	}
+	return b.String()
 }
 
 // handleModels serves /v1/models: the OpenAI-compatible list, enriched with

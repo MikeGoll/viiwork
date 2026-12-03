@@ -1,5 +1,288 @@
 # Changelog
 
+## v2.13.2
+
+- **The Strata pin is v0.2.23** (was v0.2.18; `STRATA_COMMIT` `4560d03`).
+  Nodes on the kv_share fork are not affected.
+  - **CUDA:** `STRATA_CUDA_IMAGE` is upstream's
+    `ghcr.io/niko1221/strata:0.2.23-cuda13`, by digest. Its Qwen engine is
+    0.1.69: **a model on this image changes its JSON's `exe` and `lib_dirs`
+    from `…/engine/0.1.64-linux-x86_64-cuda-cuda13` to
+    `…/engine/0.1.69-linux-x86_64-cuda-cuda13`**. The image's
+    `/opt/strata/terminal/COMMIT` (`199989c`) is a build upstream has not
+    published; its server differs from the tag in one line (the tag also sizes
+    a custom model file, `custom_models.own_path_inputs`), which a viiwork
+    model never uses.
+  - **gfx906 needs a patch again**: `docker/strata/gfx906-v0.2.23.patch` adds
+    three HIP aliases (`cudaDeviceGetP2PAttribute`,
+    `cudaDevP2PAttrNativeAtomicSupported`, `cudaDeviceGetPCIBusId`) that the
+    new `peer_experts.cpp` calls, and the build passes
+    `-DSTRATA_BUILD_INKLING=OFF`: the Inkling-2-Mini engine (0.2.19+) is on by
+    default and enables CUDA in a gfx906 build, so configure stopped at
+    "Failed to find nvcc" (upstream's own `docs/AMD_HIP.md` command fails the
+    same way). Only `strata` is built. Paths are unchanged from v0.2.18.
+  - **Upstream changes an operator will notice** (0.2.19-0.2.23): a request
+    with no sampling on an `--mtp` model uses the model card's sampling again
+    (0.2.22, #7070; since 0.2.20 it ran greedy); one accuracy fix in Qwen's
+    prompt reading that can change answers after a few tokens (0.2.21, #6776);
+    long-prompt NaN fixes at 24k-45k tokens (0.2.20, #6431). Inkling-2-Mini and
+    Hy4-Flash are engines viiwork has not run.
+  - **Served on gfx906 on 2026-11-29** (gb3, Qwen3.8-Flash-Next IQ3_XXS, one
+    backend on five Radeon VIIs, 262,144 context, MTP; JSON unchanged from
+    v0.2.18): needles at 43k, 161k and three at about 200k tokens all correct,
+    prompts read at 866 to 988 tok/s (v0.2.18: 841 to 994), decode 40 to 44
+    tok/s, no GPU reset. The CUDA image builds and starts; no card has served
+    it, and the RTX 5090 nodes stay on the kv_share fork.
+
+- **FreeToken 0.2.3** (was 0.2.1) in `docker/Dockerfile.freetoken`; its
+  kernel-cache wheel `0.2.3+cu130` matches. The image builds; no mesh node runs
+  FreeToken, so it has not served under this release.
+- **Go 1.27.4** (was 1.27.2) in `go.mod` and every Dockerfile, and
+  `golang.org/x/term` v0.48.0 (`x/net` v0.63.0, `x/sync` v0.25.0, `x/sys`
+  v0.50.0 indirect). `memberlist`, `mdns` and `yaml.v3` are current. llama.cpp
+  (b12359) and vLLM (v0.32.0) stay: neither has a patch release on its line.
+- **The kv_share fork moves to Strata v0.2.23** (`v0.2.23-kvx1` on
+  janit/Strata): same session file format and endpoints; engine 0.1.70, so a
+  fork node's JSON names `…/engine/0.1.70-linux-x86_64-cuda-cuda13`. Upstream
+  now fingerprints the MTP drafter differently, so a replica does not cross
+  between a 0.2.13 and a 0.2.23 engine: move a kv_share group's hosts together.
+
+## v2.13.1
+
+- **The Strata pin is v0.2.18** (was v0.2.15; `STRATA_COMMIT` `6e38f58`).
+  Nodes that run their own Strata image (the kv_share fork) are not affected.
+  **Upstream's server has no session endpoints, so kv_share does not run on
+  either image**: a node in a kv_share group stays on the fork.
+  - **CUDA:** upstream publishes a cuda13 image for 0.2.18, so
+    `STRATA_CUDA_IMAGE` is `ghcr.io/niko1221/strata:0.2.18-cuda13` again, by
+    digest, and `make docker-strata-cuda-base` is no longer a step. The
+    engine is 0.1.64: **a model on this image changes its JSON's `exe` and
+    `lib_dirs` from `…/engine/0.1.60-linux-x86_64-cuda-cuda13` to
+    `…/engine/0.1.64-linux-x86_64-cuda-cuda13`**; `strata.dir` and
+    `strata.python` stay. `scripts/build-strata-cuda-base.sh` remains for a
+    release with no image and follows upstream's new `tools/docker/` paths.
+  - **gfx906:** upstream moved its tree at 0.2.16 (`engine/`, `terminal/`),
+    so the server is now in `/opt/strata/terminal`: **a model on this image
+    changes `strata.dir` and its JSON's `cwd` from `/opt/strata` to
+    `/opt/strata/terminal`** (the expert profile moves to
+    `/opt/strata/terminal/data/` too). The engine stays
+    `/opt/strata/build-906/strata`. The patch is gone: upstream carries its
+    two HIP aliases since 0.2.17.
+  - **Upstream changes an operator will notice.** The route tail skip is off
+    by default since 0.2.17 (`STRATA_ROUTE_TAIL_SKIP`; `=7` turns it back
+    on): answers match a run without it, and decode is slower where it was on
+    (NVIDIA; 47.0 against 50.8 tok/s on two A4000 in upstream's numbers).
+    0.2.16 moved every engine to Strata's own kernels; upstream reports the
+    same tokens as 0.2.15 on its test prompts. 0.2.18 adds the Hy4-Flash
+    family as a separate engine (`components/shapes/hy4` in the CUDA image),
+    which viiwork has not run.
+  - **Served on CUDA, not yet on gfx906.** The CUDA image served
+    Qwen3.8-Flash-Next (IQ3_XXS, four slots of 262,144, MTP, vision) on an
+    RTX 5090 on 2026-11-22: loaded in 50 to 80 s, chat, an image, and a
+    needle in a 43k-token prompt correct, the prompt read at about 3,860
+    tok/s. The gfx906 image builds and starts its engine (`qwen4exp`) and
+    server; no card has served it. With the old gfx906 `dir` the backend
+    fails at once: `No module named 'serve'`.
+  - **Parallel slots run without MTP drafts** on upstream's default ("Drafting:
+    none in parallel slots"; a single request still drafts). Leave it: on the
+    RTX 5090, four and eight requests at once ran 204 to 242 tok/s in all
+    without the drafts and 161 to 219 with `--batch-mtp`, at 53 to 70 tok/s
+    each either way. Against the fork on the same card (2026-10-23), needles
+    at 117k, 148k and 200k tokens read at 3,728 / 3,628 / 3,561 tok/s (was
+    3,541 / 3,466 / 3,457) and decoded at 200 to 208 tok/s, and four at once
+    ran 53 to 64 tok/s each (was 41 to 50).
+
+## v2.13.0
+
+- **Modality: voice and image models in the mesh.** A model on
+  `/v1/capacity`, `/v1/status` and `/v1/fleet/capacity` (model and host) may
+  carry `"modality": "voice"` or `"image"`, published by a member that serves
+  something other than a text LLM (viiwork-voice, which joins as an ordinary
+  `node`). Absent is text, which every earlier node is, and an unknown value
+  counts as not text.
+  - **Never text inference.** Such a host is never a candidate for chat,
+    completions, embeddings or any client-dialect path (`peerFreeLocked`), and
+    neither `?host=` nor `?prefer=` makes it one.
+  - **A clear refusal.** A request for a model the fleet serves only that way
+    is refused at once with 400, `{"error":{"type":"invalid_request",
+    "code":"model_modality",...}}`, naming the modality and the nodes that
+    serve it: never queued, never 503. An alias to one resolves to it ahead of
+    its fallbacks and gets the same answer.
+  - **Listings.** These models are left out of `/v1/models`, `/api.json` and
+    `/v1/model/info` (and so is an alias to one). `/v1/fleet/capacity` lists
+    them with their modality; when a name is also served as text, only the
+    text hosts count toward its totals and context floor. `/mesh` badges them
+    ("voice only", "image only") and offers no chat link.
+  - **Contract.** Additive and omitempty throughout: `modality` on
+    `ModelCapacity`, `ModelStatus`, `FleetModel` and `FleetHost`, and one
+    field outside it, `error.code`. Routing allocates as before.
+  - **Not yet run on the fleet.** The dashboard badge has not been checked in
+    a browser.
+
+## v2.12.2
+
+- **The Strata pin is v0.2.15** (was v0.2.14; `STRATA_COMMIT` `c775728`).
+  Upstream's 0.2.15 changes the app and the Terminal only: the engine stays
+  0.1.60, the same files as 0.2.14, so the CUDA engine archive checksum
+  (`STRATA_CUDA_ENGINE_SHA256`) is unchanged. This release changes no viiwork
+  code, and nodes that run their own Strata image (the kv_share fork) are not
+  affected.
+  - **CUDA:** `scripts/build-strata-cuda-base.sh` builds the base image at the
+    new commit (`strata-cuda-base:0.2.15`); the engine directory is still
+    `/opt/strata/components/engine/0.1.60-linux-x86_64-cuda-cuda13`. Upstream
+    published no 0.2.15 image either, and its `build.sh` still leaves
+    `third_party/strata-gguf-py` out, which the script adds.
+  - **gfx906:** the patch is renamed `gfx906-v0.2.15.patch`, content
+    unchanged, and applies. The image compiles and the engine starts.
+  - **Not run on a card.** Neither image has served a model.
+
+## v2.12.1
+
+- **The Strata pin is v0.2.14** (was v0.2.3; `STRATA_VERSION`, `STRATA_COMMIT`
+  `09b6038`). The images `viiwork-strata` (gfx906) and `viiwork-strata-cuda`
+  are built from it. Nodes that run their own Strata image (the kv_share
+  fork) are not affected: this release changes no viiwork code.
+  - **CUDA:** upstream had published no 0.2.14 image, so
+    `scripts/build-strata-cuda-base.sh` (`make docker-strata-cuda-base`)
+    builds it from upstream's `docker/build.sh` and the engine package of the
+    signed update feed. It refuses any other commit than the pin and any
+    engine archive but `STRATA_CUDA_ENGINE_SHA256`. The engine directory is
+    now `/opt/strata/components/engine/0.1.60-linux-x86_64-cuda-cuda13`, so a
+    model that uses this image changes `exe` and `lib_dirs` from `0.1.48`.
+    Upstream's `build.sh` leaves `third_party/strata-gguf-py` out of its
+    build context at this tag; the script adds it.
+  - **gfx906:** the patch is the v0.2.3 one, unchanged, and applies. Strata
+    vendors ggml now, so the build no longer takes a llama.cpp checkout; the
+    old step failed on that. The image compiles and the engine starts and
+    lists `qwen4exp`.
+  - **Not run on a card.** Neither image has served a model. 0.2.14 reads
+    prompts on Strata's own kernels on NVIDIA and AMD, and upstream says
+    answers can differ from 0.2.13 in some words.
+
+## v2.12.0
+
+kv_share for llama.cpp (beta1) and its beta2 hardening and llama.cpp v1.0.0,
+as one release; the entries below describe each part.
+
+- **Fix: a request that takes a slot never waits on a silent peer.** Before
+  a save, the node asks the replica peer what it holds. That call ran under
+  the push's 30 minute limit, and a request that takes the slot waits for the
+  save, so a peer that accepted the connection and never answered could hold
+  a client request for that long. The question now ends after 15 s, and the
+  session is served without a replica as before.
+- `kv_share.peers` over a LAN address needs a secured mesh: an open mesh
+  accepts a replica only from the member's mesh address (the comment in the
+  options said otherwise).
+
+## v2.12.0-beta2
+
+- **llama.cpp v1.0.0** (b12359). The CUDA and Vulkan images are on b12375,
+  the first build after 1.0 with upstream images. Every flag the engine and
+  the fleet configs pass still exists; 1.0 drops only `--defrag-thold`. The
+  slot file format is unchanged, so replicas saved by b11804 restore into 1.0
+  and a mixed group keeps working during a rollout. On gfx906 (Qwen3.8-27B
+  Q6_K, three cards), prefill is 6-8% faster; decode, slot save and restore
+  and load time are unchanged.
+- **Fix: a busy host's sessions are shared.** A request that claims a slot
+  while that slot's save is running waits for the save, and the file is kept.
+  Before, on gb1 under fleet traffic (two slots, ~18 s saves), every save was
+  dropped as taken during the save. A dropped save is now logged.
+- **Fix: a kv_share push ends when it stops making progress** (no byte for
+  90 s, at most 30 min) rather than after a fixed 5 min, so a slow link
+  finishes a large replica instead of resending it every turn.
+- **Fix: a replica the engine refuses as unusable here** (another engine
+  configuration) is removed instead of retried every turn, and each import
+  assembles its own file, so two turns of one session no longer delete each
+  other's.
+- **`kv_share.peers`** maps a member's node name to the `host:port` this node
+  sends that member's replicas to, so members on one LAN move replicas over
+  it rather than through the tailnet.
+- **Fix: no `load failed` log during a long prefill.** llama-server answers
+  the load poll from the loop the prefill holds, so the poll timed out; a
+  timeout while the backend has requests in flight is no longer logged.
+
+## v2.12.0-beta1
+
+- **kv_share for llama.cpp backends** (`llamacpp.kv_share`, off unless
+  written). The node now chooses each request's slot itself and names it in
+  the body (`id_slot`), because llama.cpp saves and restores by slot and no
+  response says which slot ran a request. A session keeps its own slot.
+  Otherwise the node takes an empty slot, then a sessionless or idle one,
+  then the least recently used. Members of a group send each other a
+  session's slot file after a turn, so a turn that spills to another host
+  resumes warm. Slot files are split into sections, so a turn sends only what
+  changed: about 600 MB of a 4 GB, 50k-token Qwen3.8-27B file. A replica is
+  restored only where the model file and the state-shaping flags match the
+  sender's. A receiver refuses (409) a replica stamped with other weights.
+- **`kv_share.local`** (llama.cpp and Strata). The node keeps its own copy of
+  every session it saves, and restores from it when the backend no longer
+  holds the session: after a restart, an update or a respawn, and when more
+  sessions than slots have taken the slot. A request that takes a slot
+  holding another session's unsaved conversation saves that conversation
+  first. Without a group, a turn is saved only once the backend is idle,
+  because a llama.cpp slot save stops every other slot. `saves: lazy` saves
+  only before a slot is reused and at shutdown.
+- **A stopping node saves the sessions still waiting for a save** before it
+  stops its backends. It gets what is left of 80 s after requests drain, and
+  at least 30 s.
+- On gb5 (gfx906, Qwen3.8-27B, three 35-51k sessions on two slots), turns
+  after a node restart took 20-42 s against 115-203 s cold. Within one
+  process, llama.cpp's own `--cache-ram` is as fast.
+- **Fix: a kv_share store near `max_gib` no longer evicts a neighbour on
+  every update of a large replica.** Making room counted the replica that the
+  update replaces.
+
+No wire contract changes: `id_slot` is engine-facing only, and the kv_share
+endpoints are the ones v2.11.0 added.
+
+## v2.11.4
+
+- **The thinking rewrite no longer loses or keeps the wrong text when a
+  backend escapes its think tags.** With `think: false`, the fast path that
+  drops reasoning tokens inside a `<think>` block matched tags on the raw
+  bytes. An engine that writes `</think>` as `\u003c/think\u003e` (any Go
+  JSON encoder does) never closed the block, so the answer after it was lost.
+  A `<think>` inside an open block did not reset the buffer, so a truncated
+  reply salvaged text the slow path would have dropped. Keys spelled
+  `"Choices"` or `"Delta"` were matched case-insensitively. The fast path now
+  checks the decoded text and exact names, and leaves anything else to the
+  slow path. A new test compares the two paths.
+- The rewrite's chunk probe uses `encoding/json/jsontext` with one decoder
+  per stream: a reasoning stream costs about one allocation per token instead
+  of six (−80%), and is about 30% faster in the benchmarks. A stream without
+  reasoning is unchanged.
+
+No wire contract changes.
+
+## v2.11.3
+
+**FreeToken 0.2.1 and Flint.** The `freetoken` image now pins FreeToken 0.2.1,
+the release that adds Flint, and Flint is tested end to end through a node on
+an RTX 5090: chat, tool calls, reasoning, needles to 118k tokens, two slots with
+a queue, and forwarding between nodes. `docs/models.md` compares it with
+Qwen3.8-27B on the same card, on both engines.
+
+- **FreeToken hosts publish a performance score.** The engine reports cached
+  tokens only with `--enable-cache-report`, which is off by default, so the node
+  dropped every sample and priced those hosts at the fleet median. The node
+  now always passes the flag. It has been there since at least 0.1.3, the floor.
+- **A recreated FreeToken container no longer compiles on its first request.**
+  The compiled kernels land in `~/.triton` and `~/.cache/flashinfer`, and the
+  compose file persisted neither: 85 s with Flint on a 5090, after the backend
+  had reported healthy. With both mounted it is 1 s. **Add the two volumes from
+  `docker/compose.freetoken.yaml` to an existing compose file.** The first
+  request of a fresh install still compiles.
+- FreeToken answers `response_format` with 400 for every model, because it has
+  no constrained decoding. Use llama.cpp for a client that needs JSON mode.
+- A full review of the documentation against the code: v1 keys and peer-list
+  language are gone, routing is described as it has worked since v2.7, the
+  `/v1/mesh/stream` and `/v1/activity` sections match the server, `viiwork.yaml.example`
+  has a `cost:` block and the right Strata `parallel` rule, and kv_share is
+  covered in `docs/security.md`, `docs/mesh.md` and `docs/api-integration.md`.
+  Fleet tables now carry their date instead of saying "today".
+
+No wire contract changes.
+
 ## v2.11.2
 
 **kv_share asks about the right conversation.** v2.11.1's check asked Strata
