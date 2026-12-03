@@ -21,8 +21,9 @@ type Options struct {
 	// there it is /opt/strata/terminal/python/bin/python3 (0.1.x images:
 	// /opt/strata/.venv/bin/python).
 	Python string `yaml:"python"`
-	// Dir is the directory that holds serve/ (the checkout, or a 0.2 image's
-	// /opt/strata/terminal). It becomes PYTHONPATH, which is all
+	// Dir is the directory that holds serve/ (/opt/strata/terminal in both
+	// images since Strata 0.2.16, which moved it out of the checkout's root).
+	// It becomes PYTHONPATH, which is all
 	// `python -m serve.server` needs: the server finds its own files relative
 	// to itself and starts the engine in the JSON's "cwd".
 	Dir string `yaml:"dir"`
@@ -76,7 +77,7 @@ func options(path string, s engine.Spec) (Options, error) {
 	if s.Parallel < 1 || s.Parallel > parallelMax {
 		return opts, fmt.Errorf("%s.parallel must be between 1 and %d for engine %s: the engine's batch window holds %d requests (got %d)", path, parallelMax, name, parallelMax, s.Parallel)
 	}
-	if err := opts.KVShare.validate(path+"."+name+".kv_share", s); err != nil {
+	if err := validateKVShare(opts.KVShare, path+"."+name+".kv_share", s); err != nil {
 		return opts, err
 	}
 	for _, flag := range []string{"--config", "--api-key"} {

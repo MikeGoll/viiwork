@@ -100,6 +100,8 @@ type Lease struct {
 	r       *Router
 	target  Target
 	backend LocalBackend
+	slot    supervisor.SlotClaim
+	hasSlot bool
 	key     resKey
 	res     *reservation
 	once    sync.Once
@@ -109,6 +111,10 @@ func (l *Lease) Target() Target { return l.target }
 
 // Backend is the local backend, nil for a peer lease.
 func (l *Lease) Backend() LocalBackend { return l.backend }
+
+// Slot is the slot a local lease holds on a slot-addressed backend, which
+// the request must name in its body; ok is false for any other lease.
+func (l *Lease) Slot() (supervisor.SlotClaim, bool) { return l.slot, l.hasSlot }
 
 // Refused records that the lease's peer refused the request, or could not be
 // reached, before responding. Until a report received after this moment
@@ -130,6 +136,9 @@ func (l *Lease) Refused() {
 func (l *Lease) Release() {
 	l.once.Do(func() {
 		if l.backend != nil {
+			if l.hasSlot {
+				l.backend.(SlotClaimer).FreeSlot(l.slot)
+			}
 			l.backend.Release()
 		} else {
 			l.r.mu.Lock()
@@ -194,12 +203,22 @@ func (r *Router) pickWithReportsLocked(req Request, reports []capacity.Report) (
 
 	// Existence: a model nobody configures or reports is a 404, kept distinct
 	// from "that model, not on that host" (v1.8's rule).
-	existsRemote, pinListed := false, false
+	//
+	// A host that lists the model with another modality (voice, image) does
+	// not make it exist for text inference: when only such hosts list it,
+	// the answer is ErrNotText, a refusal rather than a wait, and a pin to
+	// such a host gets the same answer rather than a forward.
+	existsRemote, pinListed, otherModality, pinOther := false, false, false, false
 	for _, rep := range reports {
 		if rep.Node == r.c.Self {
 			continue
 		}
-		if _, has := rep.Model(req.Model); has {
+		if mc, has := rep.Model(req.Model); has {
+			if !textModel(mc) {
+				otherModality = true
+				pinOther = pinOther || rep.Node == req.Host
+				continue
+			}
 			existsRemote = true
 			if rep.Node == req.Host {
 				pinListed = true
@@ -207,6 +226,15 @@ func (r *Router) pickWithReportsLocked(req Request, reports []capacity.Report) (
 		}
 	}
 	if !localOK && !existsRemote {
+		if otherModality {
+			// Pinned to a host that does not list it at all, the useful
+			// answer is still where the model is.
+			q := req
+			if !pinOther {
+				q.Host = ""
+			}
+			return nil, r.modalityError(q, reports)
+		}
 		return nil, ErrModelNotFound
 	}
 	// The pin is compared against known names only; it is never dialled.
@@ -216,6 +244,9 @@ func (r *Router) pickWithReportsLocked(req Request, reports []capacity.Report) (
 				return nil, ErrHostNotServing
 			}
 		} else if !pinListed {
+			if pinOther {
+				return nil, r.modalityError(req, reports)
+			}
 			return nil, ErrHostNotServing
 		}
 	}
@@ -335,7 +366,11 @@ func (r *Router) pickLocalLocked(req Request, backends []LocalBackend) *Lease {
 		b = tied[n%len(tied)]
 	}
 	b.Acquire()
-	return &Lease{r: r, backend: b, target: Target{Local: true, Node: r.c.Self, BackendID: b.ID(), Addr: b.Addr()}}
+	l := &Lease{r: r, backend: b, target: Target{Local: true, Node: r.c.Self, BackendID: b.ID(), Addr: b.Addr()}}
+	if sc, ok := b.(SlotClaimer); ok {
+		l.slot, l.hasSlot = sc.ClaimSlot(req.SessionKey)
+	}
+	return l
 }
 
 // pickSessionLocked sends a session to the host with the highest rendezvous
@@ -428,7 +463,7 @@ func (r *Router) peerFreeLocked(req Request, rep capacity.Report, now time.Time)
 		return mc, 0, false
 	}
 	mc, has := rep.Model(req.Model)
-	if !has || mc.HealthyBackends <= 0 {
+	if !has || mc.HealthyBackends <= 0 || !textModel(mc) {
 		return mc, 0, false
 	}
 	if (req.Host != "" && rep.Node != req.Host) || req.Exclude["peer:"+rep.Node] {

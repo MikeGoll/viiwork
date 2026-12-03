@@ -27,7 +27,7 @@ that silently meant "llama.cpp for gfx906" as though no other kind existed.
 ## `docker/Dockerfile.rocm`
 
 Standard upstream llama.cpp from `ggml-org/llama.cpp`, pinned to a release tag
-(currently `b11804`, which carries Kolibri-1, Qwen3.5/3.6/3.8 hybrid DeltaNet support and
+(currently `b12359`, llama.cpp v1.0.0, which carries Kolibri-1, Qwen3.5/3.6/3.8 hybrid DeltaNet support and
 MTP speculative decoding) and patched for the gfx906 FP8 header
 incompatibility. Built on `rocm/dev-ubuntu-24.04:6.2.4-complete` — the last
 ROCm with reliable gfx906 support.
@@ -99,9 +99,25 @@ build is slow (torch and its CUDA wheels) and the image is several GB.
 
 Build: `make docker-freetoken`, off-peak.
 
-### FreeToken 0.2.0 is the pin
+### FreeToken 0.2.1 is the pin
 
-`FREETOKEN_VERSION` defaults to `0.2.0`; 0.1.3 is still the floor. The command
+`FREETOKEN_VERSION` defaults to `0.2.1`; 0.1.3 is still the floor, and Flint
+needs 0.2.1. The kernel cache resolves to the published
+`freetoken_kernel_cache-0.2.1+cu130` wheel. viiwork now also generates
+`--enable-cache-report`, present since at least 0.1.3, so a FreeToken host
+publishes a performance score. What an upgrading host has to check:
+
+- **A GGUF with a fitting `*mmproj*.gguf` in its folder now builds the vision
+  tower.** Add `--text-model-only` to `args:` for the text-only footprint.
+- **GLM-5.2 FTWs from older builds load and route with a rounded bias.** Repair
+  them with upstream's `scripts/ftw_hotfix.py`.
+- **Add the two new cache volumes** from `docker/compose.freetoken.yaml` to an
+  existing compose file, or each new container compiles again on its first
+  request.
+
+### FreeToken 0.2.0
+
+`FREETOKEN_VERSION` moved to `0.2.0`, with 0.1.3 still the floor. The command
 line viiwork generates is unchanged: every flag it passes (`--model`,
 `--served-model-name`, `--host`, `--port`, `--moe-strategy`, `--memory-ratio`,
 `--max-running-requests`, `--max-seq-len-override`, `--kv-reserve-tokens`) is
@@ -123,9 +139,9 @@ look. What an upgrading host has to check:
 - **`--moe-strategy auto` no longer picks `hybrid`** from an `ft bench bw`
   profile, and profiles from older builds are ignored. A host that relied on it
   sets `moe_backend: hybrid` and reruns `ft bench bw --model <checkpoint>`.
-- **0.2.0 serves GGUF files** (`ft serve --model <file>.gguf`; no image input
-  from GGUF yet). The node passes `models[].path` through as `--model`, but
-  no GGUF has been served under viiwork yet. The kernel cache resolves to the published
+- **0.2.0 serves GGUF files** (`ft serve --model <file>.gguf`; image input
+  from GGUF came in 0.2.1). The node passes `models[].path` through as
+  `--model`. The kernel cache resolves to the published
   `freetoken_kernel_cache-0.2.0+cu130` wheel. torch moves to 2.14.
 
 ### FreeToken 0.1.3 is the floor (viiwork 2.3.0)
@@ -166,7 +182,7 @@ installed release resolves to the published
 ## `docker/Dockerfile.strata` and `docker/Dockerfile.strata-cuda`
 
 [Strata](https://github.com/Niko1221/Strata) at the tag `STRATA_VERSION` pins in
-`docker/pins.env` (currently `v0.2.3`), with `viiwork` added. Two files rather
+`docker/pins.env` (currently `v0.2.23`), with `viiwork` added. Two files rather
 than one with a build argument, because the gfx906 image compiles the engine
 and the CUDA image does not, and the two lay Strata out differently: the
 model's block and the JSON name different paths on each
@@ -181,39 +197,73 @@ has the table).
   gfx906 libraries, so this image does not sit on the ROCm 6.2.4 base the
   llama.cpp image uses.
 - **The checkout is `/opt/strata`**, built in place as `docs/AMD_HIP.md`
-  does: `strata: {dir: /opt/strata}` and the JSON's `exe`
-  `/opt/strata/build-906/strata`, as at 0.1.x. Upstream's 0.2 Terminal and
-  engine packages are release archives this build does not make.
-- **`docker/strata/gfx906-v0.2.3.patch` carries one fix**: HIP aliases in
-  `strata_hip.h` for `cudaDeviceGetStreamPriorityRange` and
-  `cudaStreamCreateWithPriority`, which `src/core/dflash2.cpp` (new in 0.2)
-  calls on every build; without them the engine does not compile (built
-  without the patch on 2026-10-24 to check). The v0.1.45 patch's other three
-  fixes are gone: the two CMake ones are upstream since 0.2.1, and the cuBLAS
-  aliases were for the Qwen3.6 engine, which a gfx906 build no longer
-  compiles (`strata --families` lists `qwen4exp`, Qwen3.8-Flash-Next). The
-  patch is named for the version and must be re-cut when `STRATA_VERSION`
-  changes; `scripts/pins_test.sh` checks that the file the Dockerfile names
-  exists.
-- **v0.2.3 is compiled, not yet served on a card.** v0.1.45 served
-  Qwen3.8-Flash-Next under viiwork on 2026-10-18, one backend on four Radeon
-  VIIs and an MI60 (a 104k-token prompt read at 959 tok/s).
+  does (`cmake -S engine`, since upstream moved the tree into `engine/`,
+  `terminal/`, `tools/` and `docs/` at 0.2.16). The engine is
+  `/opt/strata/build-906/strata`, the JSON's `exe`; the server is in
+  `/opt/strata/terminal`, so `strata: {dir: /opt/strata/terminal}` and the
+  JSON's `cwd` `/opt/strata/terminal`, as in the CUDA image (they were
+  `/opt/strata` up to v0.2.15). Upstream's Terminal and engine packages are
+  release archives this build does not make; the system Python with
+  `terminal/requirements.txt` runs the server.
+- **One patch at v0.2.23**, `docker/strata/gfx906-v0.2.23.patch`: HIP
+  aliases in `strata_hip.h` for `cudaDeviceGetP2PAttribute`,
+  `cudaDevP2PAttrNativeAtomicSupported` and `cudaDeviceGetPCIBusId`, which
+  `src/core/peer_experts.cpp` (new after 0.2.18) calls. v0.2.18 built
+  unpatched; up to v0.2.15 a patch carried the two stream-priority aliases
+  `dflash2.cpp` needs, upstream since 0.2.17 (#6246). The Dockerfile copies and
+  `git apply`s `docker/strata/gfx906-${STRATA_VERSION}.patch`;
+  `scripts/pins_test.sh` checks that the file exists. Ninja runs with `-k 0`, so
+  a release that needs more aliases lists every missing one in one build.
+- **`-DSTRATA_BUILD_INKLING=OFF -DSTRATA_BUILD_INKLING2=OFF`.** The
+  Inkling-2-Mini engine (0.2.19+) is on by default, and its subdirectory
+  enables CUDA whenever `STRATA_ENABLE_CUDA` is on, which `STRATA_HIP_GFX906`
+  turns on; configure then stops at "Failed to find nvcc". Upstream's own
+  `docs/AMD_HIP.md` command fails the same way at v0.2.23. Only `strata` is
+  built.
+- **v0.2.23 served on gfx906 on 2026-11-29**: gb3, same model and layout as
+  v0.2.18 below, JSON unchanged. Loaded in about 320 s; needles at 43k / 161k
+  tokens and three back-to-back at 200k-203k all correct (prompt read 870 /
+  988 / 966, 884, 866 tok/s, decode 40-44 tok/s), no GPU reset, no respawn.
+  The image was built on gb3 itself (4 cores, about 10 minutes with the base
+  cached); a `docker save` over the tailnet from another site ran at 0.6 MB/s.
+- **v0.2.18 served on gfx906 on 2026-11-22**: gb3, Qwen3.8-Flash-Next
+  IQ3_XXS as one backend on five Radeon VIIs at 150 W, 262,144 context, MTP.
+  Loaded in about 330 s; needles at 117k / 148k / 200k tokens correct (prompt
+  read 994 / 905 / 841 tok/s, decode 36-43 tok/s), then 33 minutes of
+  back-to-back ~200k-token prompts with no GPU reset. The GPU hangs gb3 had
+  under v0.1.40.1 (queue preemption failed, reset failed, host hung) are two
+  bad cards, not the engine: one of them (`1c:00.0`) hung the same way under
+  v0.2.18 too (`configs/private/gb3/README.md`). Upstream calls the gfx906 build
+  community-tested: its maintainers have no gfx906 card. 0.2.16 replaced the
+  ggml and llama.cpp matrix kernels with Strata's own (what is left of ggml is
+  vendored under `engine/third_party`, so the build fetches nothing). v0.1.45
+  served Qwen3.8-Flash-Next under viiwork on 2026-10-18, one backend on four
+  Radeon VIIs and an MI60 (a 104k-token prompt read at 959 tok/s).
 - The image has no group named `render`. Give the container the host's render
   group by number, as `docker/compose.strata.yaml` does (`RENDER_GID`); with
   the name the container does not start.
 
-**`Dockerfile.strata-cuda` sits on upstream's image.** Since 0.2.1 upstream
-publishes ready-made images, so this is the same shape as `Dockerfile.vllm`:
-`STRATA_CUDA_IMAGE` (`ghcr.io/niko1221/strata:0.2.3-cuda13`, held by digest;
-its `/opt/strata/terminal/COMMIT` is `STRATA_COMMIT`) with `viiwork` added.
-Nothing is compiled, and the legacy builder works.
+**`Dockerfile.strata-cuda` sits on upstream's CUDA image of the pin.**
+`STRATA_CUDA_IMAGE` is `ghcr.io/niko1221/strata:0.2.23-cuda13`, held by
+digest; its `/opt/strata/terminal/COMMIT` is normally `STRATA_COMMIT`, but
+0.2.23's reads `199989c`, a build upstream has not published, whose server
+differs from the tag in one line (custom model sizing, unused by viiwork). `viiwork` is
+added to it, as in `Dockerfile.vllm`; nothing else is compiled, and the legacy
+builder works. Upstream publishes these images some time after a release,
+and 0.2.14 and 0.2.15 had none. For such a release `make docker-strata-cuda-base`
+(`scripts/build-strata-cuda-base.sh`) makes the same image as
+`strata-cuda-base:<version>`: it clones the tag, refuses anything but
+`STRATA_COMMIT`, fetches the cuda13 engine package through upstream's
+`tools/docker/fetch-engines.py` (signed feed, sizes and hashes checked; the
+archive must also be `STRATA_CUDA_ENGINE_SHA256`), builds with upstream's
+`tools/docker/build.sh`, and checks the image's `COMMIT`.
 
 - **cuda13 needs NVIDIA driver 580 or newer.** Its engine is built for sm_75,
   86, 89 and 120 plus PTX: RTX 20 to 50 and the A4000.
 - **The layout is upstream's 0.2 one**: the server and its Python in the
   Terminal (`strata: {dir: /opt/strata/terminal, python:
   /opt/strata/terminal/python/bin/python3}`) and the engine in a component
-  package, `/opt/strata/components/engine/0.1.48-linux-x86_64-cuda-cuda13/`,
+  package, `/opt/strata/components/engine/0.1.69-linux-x86_64-cuda-cuda13/`,
   which is the JSON's `exe` directory and its `lib_dirs`. With the 0.1.x
   paths (`/opt/strata`, `/opt/strata/.venv/bin/python`,
   `/opt/strata/engine/strata`) the backend dies at launch: **moving a CUDA
@@ -247,7 +297,7 @@ Neither engine has to be in a container — `models[].vllm.binary` and
 works and is the simpler shape for a FreeToken host. Two things bite, both
 found bringing this up on teddy:
 
-- **Python must be older than 3.15.** vLLM 0.31.0 requires `>=3.10,<3.15` (0.11.2
+- **Python must be older than 3.15.** vLLM 0.32.0 requires `>=3.11,<3.15` (0.11.2
   required `<3.14`), and a host whose `python3` is newer cannot install it at all — pip reports only that
   no version satisfies the requirement, without saying why. `uv python install
   3.12` and `uv venv --python 3.12` is the quickest fix and touches no system
@@ -305,8 +355,9 @@ deploy:
 Both compose files also set `ipc: host` — required for vLLM tensor parallelism,
 whose shards talk over shared memory — and mount `node.state_dir` as a host
 directory so the alias table survives recreating the container. The FreeToken
-one additionally mounts the JIT kernel cache and the model cache: without those
-two volumes every container start recompiles kernels and re-downloads weights.
+one additionally mounts the JIT kernel caches (`~/.triton`,
+`~/.cache/flashinfer`) and the model cache: without those volumes every new
+container recompiles kernels on its first request and re-downloads weights.
 
 ## Test images
 
