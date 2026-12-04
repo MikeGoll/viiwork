@@ -28,32 +28,54 @@ models:
     # path: /models/Qwen3.8-27B-UD-Q8_K_XL.gguf
     gpus: [0, 1, 2]
     gpus_per_backend: 3       # one backend layer-split across all three cards
-    context: 32768            # tokens PER SLOT; ~36 GB of weights on 48 GB, raise once VRAM headroom is known
-    parallel: 1
+    context: 131072           # tokens PER SLOT; tested at 128k with ~7 GB free per card (q8 KV). Up to n_ctx_train.
+    parallel: 2               # agent + sub-agent / second session at once
     startup_timeout: 45m      # split across cards, >20 GiB of weights
     llamacpp:
       binary: llama-server
       split_mode: layer       # row/tensor are refused or slow on gfx906
     args: [
-      # ---- Qwen 3.8 settings carried over; check the Qwen4 model card ----
-      "--reasoning-format", "deepseek",
-      "--reasoning-budget", "4096",
-      "--jinja",
-      "--context-shift",
+      # ---- Qwen4 coding-agent configuration ----
+      # No --context-shift: an agent should get a clean "context full" and
+      # compact, not have old turns silently dropped.
+      "--jinja",                        # required for tool calling
+      "--reasoning-format", "deepseek", # reasoning in reasoning_content
+      "--reasoning-budget", "16384",
+      "--n-predict", "32768",           # whole-file writes / big diffs
+      "--fit", "off",
       "--flash-attn", "auto",
       "--batch-size", "2048",
       "--ubatch-size", "512",
-      "--no-mmap",            # the node passes this as --load-mode none on new builds
-      "--temperature", "0.6",
+      "--no-mmap",                      # the node passes this as --load-mode none on new builds
+      "--tensor-split", "1,1,1",
+      "--cache-type-k", "f16",          # KV is cheap on this model; keep full precision
+      "--cache-type-v", "f16",
+      "--temperature", "0.6",           # check the Qwen4 model card's coding/thinking values
       "--top-p", "0.95",
       "--top-k", "20",
-      "--min-p", "0.05",
+      "--min-p", "0.0",
       "--repeat-penalty", "1.0",
       "--presence_penalty", "0.0",
-      "--tensor-split", "1,1,1",
-      "--cache-type-k", "q8_0",
-      "--cache-type-v", "q8_0",
-      "--n-predict", "16384",
+      # --------------------------------
+      # ---- Qwen 3.8 Configuration ----
+      #"--reasoning-format", "deepseek",
+      #"--reasoning-budget", "4096",
+      #"--jinja",
+      #"--context-shift",
+      #"--flash-attn", "auto",
+      #"--batch-size", "2048",
+      #"--ubatch-size", "512",
+      #"--no-mmap",
+      #"--temperature", "0.6",
+      #"--top-p", "0.95",
+      #"--top-k", "20",
+      #"--min-p", "0.05",
+      #"--repeat-penalty", "1.0",
+      #"--presence_penalty", "0.0",
+      #"--tensor-split", "1,1,1",
+      #"--cache-type-k", "q8_0",
+      #"--cache-type-v", "q8_0",
+      #"--n-predict", "16384",
       # --------------------------------
       # ---- Glimmer / Ornith Configuration ----
       #"--reasoning-format", "auto",
