@@ -21,7 +21,11 @@ RUN apt-get update && apt-get install -y cmake git
 # Do not drop this below b10430: the previous b9222 pin cannot load Qwen3.8-27B,
 # which the README recommends, and fails at load with "unknown model
 # architecture" rather than anything self-explanatory.
-ARG LLAMA_CPP_VERSION=b12359
+#
+# b12973 (2026-12-03) is the first release with Qwen4 ("model: qwen4", #33626).
+# Older builds fail to load Qwen4 GGUFs with "unknown pre-tokenizer type:
+# 'qwen4'". The mx-llama.cpp fork (Dockerfile.gfx906) did not carry it yet.
+ARG LLAMA_CPP_VERSION=b12973
 RUN git clone --branch ${LLAMA_CPP_VERSION} --depth 1 \
     https://github.com/ggml-org/llama.cpp /llama.cpp
 WORKDIR /llama.cpp

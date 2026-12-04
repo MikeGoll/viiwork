@@ -1,86 +1,82 @@
-server:
+# viiwork 2 node config (migrated from the v1 file; see docs/migrating-to-v2.md).
+# The API moved from 8080 to 8086. Mesh gossip is on 7946.
+
+node:
+  name: ""                    # empty = hostname
+  state_dir: /var/lib/viiwork
+
+api:
   host: 0.0.0.0
-  port: 8080
+  port: 8086
 
-model:
-  path: models/Qwen3.8-27B-UD-Q8_K_XL.gguf
-  #context_size: 65536
-  context_size: 131072
-  n_gpu_layers: -1
-  parallel: 1
+mesh:
+  network: lan                # lan works without tailscaled; switch to tailnet if the server is on one
+  # One machine, no shared secret. To secure it instead: set
+  # VIIWORK_MESH_SECRET=$(openssl rand -base64 32) in /etc/viiwork/mesh.env
+  # (passed in via the compose env_file) and remove this line.
+  open: true
 
-gpus:
-  devices: [0, 1, 2]
-  base_port: 9001
+gpu:
   power_limit_watts: 220
-  tensor_split:
-    enabled: true
-    mode: layer
 
-backend:
-  binary: llama-server
-  extra_args: [
-    # ---- Qwen 3.6 Configuration ----
-    #"--jinja",
-    #"--flash-attn", "auto",
-    #"--batch-size", "2048",
-    #"--ubatch-size", "2048",
-    #"--cache-type-k", "q8_0",
-    #"--cache-type-v", "q8_0",
-    #"--no-mmap",
-    #"--temperature", "0.7",
-    #"--top-p", "0.95",
-    #"--top-k", "20",
-    #"--repeat-penalty", "1.0",
-    #"--tensor-split", "1,1,1",
-    #"--n-predict", "32768",
-    # --------------------------------
-    # ---- Qwen 3.8 Configuration ----
-    "--reasoning-format", "deepseek",
-    #"--reasoning-budget", "8192",
-    "--reasoning-budget", "4096",
-    "--jinja",
-    "--context-shift",
-    "--flash-attn", "auto",
-    "--batch-size", "2048",
-    "--ubatch-size", "512",
-    "--no-mmap",
-    "--temperature", "0.6",
-    "--top-p", "0.95",
-    "--top-k", "20",
-    "--min-p", "0.05",
-    "--repeat-penalty", "1.0",
-    "--presence_penalty", "0.0",
-    "--tensor-split", "1,1,1",
-    "--cache-type-k", "q8_0",
-    "--cache-type-v", "q8_0",
-    #"--n-predict", "-1",
-    "--n-predict", "16384",
-    # --------------------------------
-    # ---- Glimmer / Ornith Configuration ----
-    #"--reasoning-format", "auto",
-    #"--jinja",
-    #"--flash-attn", "on",
-    #"--batch-size", "512",
-    #"--ubatch-size", "512",
-    #"--cache-type-k", "q8_0",
-    #"--cache-type-v", "q8_0",
-    #"--no-mmap",
-    #"--temperature", "1.0",
-    #"--top-p", "0.95",
-    #"--top-k", "64", #Glimmer
-    ##"--top-k", "20", #Ornith 1.5
-    #"--repeat-penalty", "1.0",
-    #"--tensor-split", "1,1,1",
-    # --------------------------------
-  ]
+models:
+  - name: Qwen4-35B-A3B
+    engine: llamacpp
+    # Split GGUF: point at shard 1; shard 2 must sit in the same directory.
+    path: /models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+    # Previous model:
+    # path: /models/Qwen3.8-27B-UD-Q8_K_XL.gguf
+    gpus: [0, 1, 2]
+    gpus_per_backend: 3       # one backend layer-split across all three cards
+    context: 32768            # tokens PER SLOT; ~36 GB of weights on 48 GB, raise once VRAM headroom is known
+    parallel: 1
+    startup_timeout: 45m      # split across cards, >20 GiB of weights
+    llamacpp:
+      binary: llama-server
+      split_mode: layer       # row/tensor are refused or slow on gfx906
+    args: [
+      # ---- Qwen 3.8 settings carried over; check the Qwen4 model card ----
+      "--reasoning-format", "deepseek",
+      "--reasoning-budget", "4096",
+      "--jinja",
+      "--context-shift",
+      "--flash-attn", "auto",
+      "--batch-size", "2048",
+      "--ubatch-size", "512",
+      "--no-mmap",            # the node passes this as --load-mode none on new builds
+      "--temperature", "0.6",
+      "--top-p", "0.95",
+      "--top-k", "20",
+      "--min-p", "0.05",
+      "--repeat-penalty", "1.0",
+      "--presence_penalty", "0.0",
+      "--tensor-split", "1,1,1",
+      "--cache-type-k", "q8_0",
+      "--cache-type-v", "q8_0",
+      "--n-predict", "16384",
+      # --------------------------------
+      # ---- Glimmer / Ornith Configuration ----
+      #"--reasoning-format", "auto",
+      #"--jinja",
+      #"--flash-attn", "on",
+      #"--batch-size", "512",
+      #"--ubatch-size", "512",
+      #"--cache-type-k", "q8_0",
+      #"--cache-type-v", "q8_0",
+      #"--no-mmap",
+      #"--temperature", "1.0",
+      #"--top-p", "0.95",
+      #"--top-k", "64", #Glimmer
+      ##"--top-k", "20", #Ornith 1.5
+      #"--repeat-penalty", "1.0",
+      #"--tensor-split", "1,1,1",
+      # --------------------------------
+    ]
 
 health:
   interval: 5s
   timeout: 3s
   max_failures: 3
 
-balancer:
-  latency_window: 30s
-  high_load_threshold: 1
-  max_in_flight_per_gpu: 2
+power:
+  source: none                # v1 logged "no usable power source" on this box
