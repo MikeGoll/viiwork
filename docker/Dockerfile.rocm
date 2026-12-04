@@ -7,7 +7,9 @@
 # rocm-smi is there for power limits and telemetry.
 ARG LLAMA_ROCM_BASE=mixa3607/rocm-gfx906:7.14-complete@sha256:622c025824d465faa0f5e59eea4f723845032011df273c3b11e25031965fc428
 FROM ${LLAMA_ROCM_BASE} AS llama-build
-RUN apt-get update && apt-get install -y --no-install-recommends cmake git ca-certificates \
+# The base has no make or ninja; Dockerfile.strata installs the same set.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake git ninja-build \
     && rm -rf /var/lib/apt/lists/*
 # Pin llama.cpp to a known-good release to prevent upstream breakage.
 # b12359 (2026-11-13) is llama.cpp v1.0.0, a release (a Mac downloads the same
@@ -45,7 +47,8 @@ WORKDIR /llama.cpp
 # publishes engine_version "b1". The pin is the build number.
 # ggml-hip supports only ROCm's LLVM as the compiler, so name it.
 RUN CC=/opt/rocm/llvm/bin/clang CXX=/opt/rocm/llvm/bin/clang++ \
-    cmake -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx906 -DAMDGPU_TARGETS=gfx906 \
+    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_HIP=ON -DGPU_TARGETS=gfx906 -DAMDGPU_TARGETS=gfx906 \
     -DLLAMA_BUILD_NUMBER="${LLAMA_CPP_VERSION#b}" \
     && cmake --build build --target llama-server llama-perplexity -j$(nproc)
 # Smoke test: verify binary runs and can find HIP runtime
