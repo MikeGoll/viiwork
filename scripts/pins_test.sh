@@ -16,6 +16,7 @@ check() {
 	fi
 }
 check "Dockerfile.rocm LLAMA_CPP_VERSION" "$(sed -n 's/^ARG LLAMA_CPP_VERSION=//p' docker/Dockerfile.rocm)" "$LLAMA_CPP_VERSION"
+check "Dockerfile.rocm LLAMA_ROCM_BASE" "$(sed -n 's/^ARG LLAMA_ROCM_BASE=//p' docker/Dockerfile.rocm)" "$STRATA_ROCM_BASE"
 check "Dockerfile.vllm VLLM_VERSION" "$(sed -n 's/^ARG VLLM_VERSION=//p' docker/Dockerfile.vllm)" "$VLLM_VERSION"
 check "Dockerfile.strata STRATA_VERSION" "$(sed -n 's/^ARG STRATA_VERSION=//p' docker/Dockerfile.strata)" "$STRATA_VERSION"
 check "Dockerfile.strata STRATA_COMMIT" "$(sed -n 's/^ARG STRATA_COMMIT=//p' docker/Dockerfile.strata)" "$STRATA_COMMIT"

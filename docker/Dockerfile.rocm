@@ -1,7 +1,14 @@
 # Stage 1: Build llama.cpp with ROCm/gfx906
-# Pinned to ROCm 6.2.4 -- last version with reliable gfx906 support
-FROM rocm/dev-ubuntu-24.04:6.2.4-complete AS llama-build
-RUN apt-get update && apt-get install -y cmake git
+# llama.cpp needs ROCm/HIP >= 6.3 since before b12973 ("At least ROCM/HIP V6.3
+# is required"), and AMD's own ROCm >= 6.3 images no longer ship gfx906
+# libraries. So both stages sit on the community ROCm 7 gfx906 image that
+# Dockerfile.strata uses, held by digest (STRATA_ROCM_BASE in pins.env;
+# scripts/pins_test.sh keeps the two equal). It is a "complete" image, so
+# rocm-smi is there for power limits and telemetry.
+ARG LLAMA_ROCM_BASE=mixa3607/rocm-gfx906:7.14-complete@sha256:622c025824d465faa0f5e59eea4f723845032011df273c3b11e25031965fc428
+FROM ${LLAMA_ROCM_BASE} AS llama-build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 # Pin llama.cpp to a known-good release to prevent upstream breakage.
 # b12359 (2026-11-13) is llama.cpp v1.0.0, a release (a Mac downloads the same
 # build). Upstream published no CUDA or Vulkan images for it, so those sit on
@@ -29,14 +36,16 @@ ARG LLAMA_CPP_VERSION=b12973
 RUN git clone --branch ${LLAMA_CPP_VERSION} --depth 1 \
     https://github.com/ggml-org/llama.cpp /llama.cpp
 WORKDIR /llama.cpp
-# gfx906 (Radeon VII) has no FP8 hardware; the HIP 6.2+ header defines
-# __hip_fp8_e4m3 only for newer archs, causing a compile error.
-RUN sed -i 's/#if HIP_VERSION >= 60200000/#if HIP_VERSION >= 99999999/' \
-    ggml/src/ggml-cuda/vendors/hip.h
+# No FP8 patch: the old `#if HIP_VERSION >= 60200000` gate it rewrote is gone
+# from hip.h, and on ROCm 7 __hip_fp8_e4m3 is a software type that compiles
+# for gfx906. If it ever fails to, gate the FP8 typedef in
+# ggml/src/ggml-cuda/vendors/hip.h out for gfx906.
 # The clone is shallow, so llama.cpp's own build number (a commit count) would
 # be 1 and `llama-server --version` would say "build 1": the node then
 # publishes engine_version "b1". The pin is the build number.
-RUN cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 \
+# ggml-hip supports only ROCm's LLVM as the compiler, so name it.
+RUN CC=/opt/rocm/llvm/bin/clang CXX=/opt/rocm/llvm/bin/clang++ \
+    cmake -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx906 -DAMDGPU_TARGETS=gfx906 \
     -DLLAMA_BUILD_NUMBER="${LLAMA_CPP_VERSION#b}" \
     && cmake --build build --target llama-server llama-perplexity -j$(nproc)
 # Smoke test: verify binary runs and can find HIP runtime
@@ -53,7 +62,7 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -ldflags "-X main.version=${VERSION}" -o /viiwork ./cmd/viiwork
 
 # Stage 3: Runtime
-FROM rocm/dev-ubuntu-24.04:6.2.4-complete
+FROM ${LLAMA_ROCM_BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends ipmitool && rm -rf /var/lib/apt/lists/*
 COPY --from=llama-build /llama.cpp/build/bin/llama-server    /usr/local/bin/
 COPY --from=llama-build /llama.cpp/build/bin/llama-perplexity /usr/local/bin/
