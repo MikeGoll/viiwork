@@ -27,10 +27,13 @@ that silently meant "llama.cpp for gfx906" as though no other kind existed.
 ## `docker/Dockerfile.rocm`
 
 Standard upstream llama.cpp from `ggml-org/llama.cpp`, pinned to a release tag
-(currently `b12359`, llama.cpp v1.0.0, which carries Kolibri-1, Qwen3.5/3.6/3.8 hybrid DeltaNet support and
-MTP speculative decoding) and patched for the gfx906 FP8 header
-incompatibility. Built on `rocm/dev-ubuntu-24.04:6.2.4-complete` — the last
-ROCm with reliable gfx906 support.
+(currently `b12973`, after llama.cpp v1.0.0, which carries Kolibri-1, Qwen3.5/3.6/3.8 hybrid DeltaNet support,
+MTP speculative decoding and Qwen4-35B-A3B, which needs `b12969` or later) and patched for the gfx906 FP8 header
+incompatibility. Built on ROCm 7.14 from the community gfx906 image
+(`GFX906_ROCM_BASE` in `docker/pins.env`), the base `Dockerfile.strata` uses.
+Up to v2.13 it was `rocm/dev-ubuntu-24.04:6.2.4-complete`, the last AMD ROCm
+with gfx906 libraries, but llama.cpp refuses ROCm older than 6.3 since
+`b12414`, and Qwen4-35B-A3B needs `b12969`.
 
 **`--no-mmap` is gone in `b11371`.** `--mmap`, `--no-mmap`, `--mlock` and
 `--direct-io` were deprecated in favour of `--load-mode` and then removed; the
@@ -182,7 +185,7 @@ installed release resolves to the published
 ## `docker/Dockerfile.strata` and `docker/Dockerfile.strata-cuda`
 
 [Strata](https://github.com/Niko1221/Strata) at the tag `STRATA_VERSION` pins in
-`docker/pins.env` (currently `v0.2.23`), with `viiwork` added. Two files rather
+`docker/pins.env` (currently `v0.2.28`), with `viiwork` added. Two files rather
 than one with a build argument, because the gfx906 image compiles the engine
 and the CUDA image does not, and the two lay Strata out differently: the
 model's block and the JSON name different paths on each
@@ -192,10 +195,9 @@ has the table).
 **`Dockerfile.strata` is the gfx906 build** (Radeon VII, Instinct MI50 / MI60).
 
 - **The base is a community image**, `mixa3607/rocm-gfx906:7.14-complete`
-  (pinned by digest as `STRATA_ROCM_BASE` in `docker/pins.env`), the one
+  (pinned by digest as `GFX906_ROCM_BASE` in `docker/pins.env`), the one
   upstream's own `docs/AMD_HIP.md` documents. AMD's ROCm no longer ships
-  gfx906 libraries, so this image does not sit on the ROCm 6.2.4 base the
-  llama.cpp image uses.
+  gfx906 libraries. Since v2.14.0 the llama.cpp image sits on the same base.
 - **The checkout is `/opt/strata`**, built in place as `docs/AMD_HIP.md`
   does (`cmake -S engine`, since upstream moved the tree into `engine/`,
   `terminal/`, `tools/` and `docs/` at 0.2.16). The engine is
@@ -205,15 +207,24 @@ has the table).
   `/opt/strata` up to v0.2.15). Upstream's Terminal and engine packages are
   release archives this build does not make; the system Python with
   `terminal/requirements.txt` runs the server.
-- **One patch at v0.2.23**, `docker/strata/gfx906-v0.2.23.patch`: HIP
+- **One patch at v0.2.28**, `docker/strata/gfx906-v0.2.28.patch`: HIP
   aliases in `strata_hip.h` for `cudaDeviceGetP2PAttribute`,
   `cudaDevP2PAttrNativeAtomicSupported` and `cudaDeviceGetPCIBusId`, which
-  `src/core/peer_experts.cpp` (new after 0.2.18) calls. v0.2.18 built
-  unpatched; up to v0.2.15 a patch carried the two stream-priority aliases
-  `dflash2.cpp` needs, upstream since 0.2.17 (#6246). The Dockerfile copies and
-  `git apply`s `docker/strata/gfx906-${STRATA_VERSION}.patch`;
-  `scripts/pins_test.sh` checks that the file exists. Ninja runs with `-k 0`, so
-  a release that needs more aliases lists every missing one in one build.
+  `src/core/peer_experts.cpp` (new after 0.2.18) calls, and for
+  `cudaErrorInvalidValue` (`src/prefill/gdn_chunk.cu`, new after 0.2.23); and
+  an include of the runtime in `kernels/kv_fp8.hpp` (new after 0.2.23), whose
+  `__forceinline__` clang HIP does not define before the header as nvcc does.
+  v0.2.18 built unpatched; up to v0.2.15 a patch carried the two
+  stream-priority aliases `dflash2.cpp` needs, upstream since 0.2.17 (#6246).
+  The Dockerfile copies and `git apply`s
+  `docker/strata/gfx906-${STRATA_VERSION}.patch`; `scripts/pins_test.sh`
+  checks that the file exists. Ninja runs with `-k 0`, so a release that needs
+  more aliases lists every missing one in one build.
+- **The checkout is built twice.** `build-906/strata` is the release engine
+  (Qwen3.8-Flash-Next and its family); `build-906-q4/strata` is the same tree
+  at `-DSTRATA_GEOMETRY=q4_lite`, the engine for Qwen4-35B-A3B, which upstream
+  ships as the separate `strata-q4-lite` package. Both use the one server in
+  `terminal/`.
 - **`-DSTRATA_BUILD_INKLING=OFF -DSTRATA_BUILD_INKLING2=OFF`.** The
   Inkling-2-Mini engine (0.2.19+) is on by default, and its subdirectory
   enables CUDA whenever `STRATA_ENABLE_CUDA` is on, which `STRATA_HIP_GFX906`
@@ -244,26 +255,30 @@ has the table).
   the name the container does not start.
 
 **`Dockerfile.strata-cuda` sits on upstream's CUDA image of the pin.**
-`STRATA_CUDA_IMAGE` is `ghcr.io/niko1221/strata:0.2.23-cuda13`, held by
-digest; its `/opt/strata/terminal/COMMIT` is normally `STRATA_COMMIT`, but
-0.2.23's reads `199989c`, a build upstream has not published, whose server
-differs from the tag in one line (custom model sizing, unused by viiwork). `viiwork` is
+`STRATA_CUDA_IMAGE` names upstream's `ghcr.io/niko1221/strata:<version>-cuda13`
+by digest when it exists; at v0.2.28 it did not yet (2026-12-05), so the pin
+is the local `strata-cuda-base:0.2.28` (below). The image's
+`/opt/strata/terminal/COMMIT` is normally `STRATA_COMMIT` (0.2.23's upstream
+image read `199989c`, a build upstream had not published). `viiwork` is
 added to it, as in `Dockerfile.vllm`; nothing else is compiled, and the legacy
 builder works. Upstream publishes these images some time after a release,
-and 0.2.14 and 0.2.15 had none. For such a release `make docker-strata-cuda-base`
+and 0.2.14, 0.2.15 and 0.2.28 had none. For such a release `make docker-strata-cuda-base`
 (`scripts/build-strata-cuda-base.sh`) makes the same image as
 `strata-cuda-base:<version>`: it clones the tag, refuses anything but
 `STRATA_COMMIT`, fetches the cuda13 engine package through upstream's
 `tools/docker/fetch-engines.py` (signed feed, sizes and hashes checked; the
-archive must also be `STRATA_CUDA_ENGINE_SHA256`), builds with upstream's
-`tools/docker/build.sh`, and checks the image's `COMMIT`.
+archive must also be `STRATA_CUDA_ENGINE_SHA256`) and the feed's shape engines
+beside it (hy4, inkling2, ling32 and q4_lite, the last also checked against
+`STRATA_CUDA_Q4_LITE_SHA256`), builds with upstream's `tools/docker/build.sh`,
+and checks the image's `COMMIT`. Qwen4-35B-A3B runs on the q4_lite package,
+`/opt/strata/components/shapes/q4_lite/engine/0.1.74-linux-x86_64-cuda-cuda13/`.
 
 - **cuda13 needs NVIDIA driver 580 or newer.** Its engine is built for sm_75,
   86, 89 and 120 plus PTX: RTX 20 to 50 and the A4000.
 - **The layout is upstream's 0.2 one**: the server and its Python in the
   Terminal (`strata: {dir: /opt/strata/terminal, python:
   /opt/strata/terminal/python/bin/python3}`) and the engine in a component
-  package, `/opt/strata/components/engine/0.1.69-linux-x86_64-cuda-cuda13/`,
+  package, `/opt/strata/components/engine/0.1.73-linux-x86_64-cuda-cuda13/`,
   which is the JSON's `exe` directory and its `lib_dirs`. With the 0.1.x
   paths (`/opt/strata`, `/opt/strata/.venv/bin/python`,
   `/opt/strata/engine/strata`) the backend dies at launch: **moving a CUDA

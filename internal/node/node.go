@@ -23,6 +23,7 @@ import (
 	"github.com/janit/viiwork/v2/energy"
 	"github.com/janit/viiwork/v2/internal/activity"
 	"github.com/janit/viiwork/v2/internal/alias"
+	_ "github.com/janit/viiwork/v2/internal/api/anthropic" // the Messages API dialect (contract C8)
 	"github.com/janit/viiwork/v2/internal/catalog"
 	"github.com/janit/viiwork/v2/internal/clientuse"
 	"github.com/janit/viiwork/v2/internal/config"
@@ -351,9 +352,10 @@ func New(cfg *config.Config, o Options) (*Node, error) {
 	n.router = route.New(route.Config{
 		Self: n.name, Local: parkedLocal{inner: route.SupervisorModels(n.sup), n: n}, Remote: n.capPoller,
 		StaleAfter: cfg.Routing.StaleAfter.Duration, QueueMax: cfg.Routing.QueueMax,
-		QueueTimeout: cfg.Routing.QueueTimeout.Duration,
-		Performance:  cfg.Routing.PerformanceOn(),
-		LocalImages:  n.sup.Images,
+		QueueTimeout:  cfg.Routing.QueueTimeout.Duration,
+		Performance:   cfg.Routing.PerformanceOn(),
+		LocalImages:   n.sup.Images,
+		LocalModality: n.sup.Modality,
 		LocalKVShare: func(model string) (string, int, bool) {
 			g := n.sessions.Group(model)
 			c, _ := n.sessions.ImportCost(model)
@@ -403,7 +405,8 @@ func New(cfg *config.Config, o Options) (*Node, error) {
 		StaleAfter: cfg.Routing.StaleAfter.Duration,
 		Pipelines:  resolverPipelines, PipelineExec: executor,
 		Resolve: n.resolver.Resolve, ExtraModels: n.resolver.ModelEntries,
-		Perf: n.perf, PublishPerf: cfg.Routing.PerformanceOn(), Usage: n.usageReporting,
+		ResolveDecision: n.resolver.ResolveDecision,
+		Perf:            n.perf, PublishPerf: cfg.Routing.PerformanceOn(), Usage: n.usageReporting,
 		SeparateReasoning: n.separatesReasoning,
 		Clients:           n.clients.Load, ClientUse: n.ledger,
 		Sessions: n.sessions,
@@ -615,7 +618,15 @@ func (n *Node) Run(ctx context.Context) error {
 		n.apiPort.Store(int32(tcp.Port))
 	}
 	n.apiAddr.Store(ln.Addr().String())
-	n.selfAddr.Store(selfDialAddr(ln.Addr()))
+	self := selfDialAddr(ln.Addr())
+	n.selfAddr.Store(self)
+	// The hybrid engine's Command runs in this process and reads the
+	// environment (the child env is built later, from os.Environ), so the
+	// node's own API URL goes into the process environment, not only into
+	// the child env: set once, before any engine launch.
+	if err := os.Setenv("VIIWORK_SELF_API", "http://"+self); err != nil {
+		n.logf("api: cannot publish VIIWORK_SELF_API to the environment: %v", err)
+	}
 	if wildcardHost(cfg.API.Host) {
 		n.logf("api: listening on every network interface (api.host %q). The API authenticates nothing — "+
 			"inference, prompt history, aliases and power control are open to every network this machine is on. "+

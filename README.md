@@ -24,7 +24,7 @@ GPU resources are available from any endpoint.
 | | |
 |---|---|
 | One API per machine | Every model on the box on port 8086 → [configuration](docs/configuration.md) |
-| Four engines | llama.cpp, vLLM, FreeToken, Strata side by side → [models](docs/models.md) |
+| Six engines | llama.cpp, vLLM, FreeToken, Strata, SystemOne, hybrid side by side → [models](docs/models.md) |
 | Self-assembling mesh | No peer lists; routes to whoever has a free slot → [mesh](docs/mesh.md) |
 | Aliases | Stable names like `stable-coder`, switched once for the fleet → [aliases](docs/mesh.md#aliases) |
 | Dashboards | Models, jobs, backends, prompts, power → [dashboards](docs/dashboards.md) |
@@ -147,9 +147,11 @@ models:
 | `llamacpp` | `llama-server` (reference) | CPU or GPU |
 | `vllm` | `vllm serve` | tensor-parallel across its cards |
 | `freetoken` | `ft serve` | one card per process, MoE experts in host RAM |
-| `strata` | `python -m serve.server` (Strata) | one model family, layers split across a backend's cards |
+| `strata` | `python -m serve.server` (Strata) | Qwen3.8-Flash-Next and Qwen4-35B-A3B, layers split across a backend's cards |
+| `systemone` | `llama-server` (decision mode) | typed questions on `POST /v1/systemone`, no text generation → [systemone](docs/systemone.md) |
+| `hybrid` | the node's own binary (`viiwork hybrid-backend`) | no weights: a rule program over the fleet's models → [hybrid](docs/hybrid.md) |
 
-All four can run on one node. Adding an engine is one package plus one line.
+All six can run on one node. Adding an engine is one package plus one line.
 → [docs/adding-an-engine.md](docs/adding-an-engine.md)
 
 ## Models and hardware
@@ -157,9 +159,12 @@ All four can run on one node. Adding an engine is one package plus one line.
 - **gfx906 rule:** a dense model that doesn't fit one card costs ~3× throughput
 - **FreeToken exception:** big sparse MoE models on a single card, at the cost
   of load time
-- **Strata:** one sparse MoE family (Qwen3.8-Flash-Next) with its layers split
-  across a backend's cards and the experts in host RAM; runs on gfx906 →
+- **Strata:** sparse MoE models (Qwen3.8-Flash-Next and Qwen4-35B-A3B) with
+  their layers split across a backend's cards and the experts in host RAM; runs on gfx906 →
   [models](docs/models.md#strata-one-moe-family-across-several-cards)
+- **Qwen4-35B-A3B** at 262,144 tokens per slot on llama.cpp and Strata: 192 and
+  246 tok/s decode on one RTX 5090, 33 and 47 on two Radeon VIIs →
+  [models](docs/models.md#qwen4-35b-a3b)
 
 What the Radeon VII hosts served on 2026-09-13:
 
@@ -185,6 +190,7 @@ driving the fleet. → [docs/security.md](docs/security.md)
 | Endpoint | What |
 |---|---|
 | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` | Inference, routed by model (`?host=` pins a node, `?prefer=` names favourites) |
+| `/v1/messages` | Anthropic's Messages API, for Claude Code (v2.15.0); translated to the above at the node |
 | `/v1/models` | Every model in the mesh, with context length |
 | `/health` | Node health |
 | `/v1/capacity`, `/v1/fleet/capacity` | Slots and load, this node or the whole mesh |
@@ -224,6 +230,7 @@ darwin/arm64. → [BUILDS.md](BUILDS.md) · [docs/releases.md](docs/releases.md)
 | [releases.md](docs/releases.md) | Verifying, updating, publishing |
 | [macos.md](docs/macos.md) | A Mac as a node |
 | [thinking-models.md](docs/thinking-models.md) | Controlling reasoning output |
+| [hybrid.md](docs/hybrid.md) | Hybrid models: a rule program over the fleet |
 | [adding-an-engine.md](docs/adding-an-engine.md) | The engine contract |
 | [energy-store-format.md](docs/energy-store-format.md) | Energy file format |
 | [tensor-split-design.md](docs/tensor-split-design.md) | Multi-GPU backends |
