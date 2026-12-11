@@ -19,12 +19,15 @@ streaming the rest from host memory. See
 [Large models on one card](#large-models-on-one-card-freetoken-and-moe-offload).
 The `strata` engine does the same for one model family on gfx906 itself, with
 the layers split across a backend's cards: see
-[Strata](#strata-one-moe-family-across-several-cards).
+[Strata](#strata-one-moe-family-across-several-cards). Qwen4-35B-A3B, which
+runs on both llama.cpp and Strata, is measured side by side on gfx906 and on
+NVIDIA cards in [Qwen4-35B-A3B](#qwen4-35b-a3b).
 
 - [What the reference fleet ran on 2026-09-13](#what-the-reference-fleet-ran-on-2026-09-13)
 - [Large models on one card: FreeToken and MoE offload](#large-models-on-one-card-freetoken-and-moe-offload)
 - [Flint and Qwen3.8-27B on one RTX 5090](#flint-and-qwen38-27b-on-one-rtx-5090)
 - [Strata: one MoE family across several cards](#strata-one-moe-family-across-several-cards)
+- [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - [Models from viiwork-parrot](#models-from-viiwork-parrot)
 - [Tuning rules measured on gfx906](#tuning-rules-measured-on-gfx906)
 - [Validated production deployments](#validated-production-deployments)
@@ -293,6 +296,8 @@ Qwen3.8-Flash-Next (a 125B-parameter sparse MoE) in several sizes and
 fine-tunes. Like FreeToken it keeps the experts in host memory and the hot ones
 on the card; unlike FreeToken a backend spans **several cards through a layer
 split**, and it has a gfx906 build, so it runs on the Radeon VII hosts.
+Since v2.14.0 both Strata images also carry a second build for Qwen4-35B-A3B,
+from a pull request not yet in a release; see [Qwen4-35B-A3B](#qwen4-35b-a3b).
 
 Each backend is a Python server that starts the C++ engine from a JSON config.
 viiwork launches and probes the Python server; **`path` is that JSON file, not
@@ -320,17 +325,17 @@ models:
   upstream's ready-made image) lay Strata out differently, and the model's block and
   the JSON must name what is in the image they run on:
 
-  | | `viiwork-strata` (gfx906, Strata 0.2.23) | `viiwork-strata-cuda` (Strata 0.2.23) |
+  | | `viiwork-strata` (gfx906, Strata 0.2.28) | `viiwork-strata-cuda` (Strata 0.2.28) |
   |---|---|---|
   | `strata.dir` | `/opt/strata/terminal` | `/opt/strata/terminal` |
   | `strata.python` | `python3` (default) | `/opt/strata/terminal/python/bin/python3` |
-  | JSON `"exe"` | `/opt/strata/build-906/strata` | `/opt/strata/components/engine/0.1.69-linux-x86_64-cuda-cuda13/strata` |
+  | JSON `"exe"` | `/opt/strata/build-906/strata` | `/opt/strata/components/engine/0.1.73-linux-x86_64-cuda-cuda13/strata` |
   | JSON `"cwd"` | `/opt/strata/terminal` | `/opt/strata/terminal` |
-  | JSON `"lib_dirs"` | — | `["/opt/strata/components/engine/0.1.69-linux-x86_64-cuda-cuda13"]` |
+  | JSON `"lib_dirs"` | — | `["/opt/strata/components/engine/0.1.73-linux-x86_64-cuda-cuda13"]` |
   | expert profile | `/opt/strata/terminal/data/expert-profile.bin` | `/opt/strata/terminal/data/expert-profile.bin` |
 
-  The engine directory is named for the engine package's version (0.1.69 in
-  Strata 0.2.23; the fork's current kv_share build is 0.1.51). With another image's
+  The engine directory is named for the engine package's version (0.1.73 in
+  Strata 0.2.28; the kv_share fork's `v0.2.28-kvx4` build is 0.1.75.0). With another image's
   paths the backend dies at launch. The gfx906 image's `dir`, `cwd` and
   profile were under `/opt/strata` up to Strata 0.2.15 (viiwork v2.13.0 and
   earlier), before upstream moved the server into `terminal/`. The CUDA
@@ -478,8 +483,8 @@ that host is full, the turn spills to the next one and pays a cold prefill:
 
 Requirements: a janit/Strata kv-export build, which nothing checks, so on
 another build no session is shared and nothing says so (upstream Strata plus the session save, import and delta endpoints, which
-upstream lacks; `v0.2.6-kvx2` on Strata 0.2.6 is current, and the oldest that
-lets the node re-import an evicted copy reliably). Refused at start when
+upstream lacks; `v0.2.28-kvx4` on Strata 0.2.28 is current, and `v0.2.6-kvx2`
+the oldest that lets the node re-import an evicted copy reliably). Refused at start when
 unmet: `"slot_save_path"` in the JSON at a path the
 node reads and writes (in the Docker image the node and the engine share the
 container, so it is the same path), a conversation cache (on by default
@@ -490,10 +495,39 @@ tmpfs was slower (1.12 s against 0.68 s). Members of a group must load the
 same model files with the same JSON: Strata checks both fingerprints and
 refuses anything else on import.
 
+**Qwen4-35B-A3B shares sessions from `v0.2.28-kvx4`.** Its engine is a shape
+engine (`-DSTRATA_GEOMETRY=q4_lite`), which upstream ships only as the signed
+`strata-q4-lite` package, built from the unpatched tree: that package has no
+session endpoints, so a Qwen4 model on it shares nothing. The fork builds the
+patched tree a second time for the shape:
+
+```sh
+./build.sh v0.2.28 --shape q4_lite --tag strata-cuda:v0.2.28-kvx4   # janit/Strata, branch kvx
+```
+
+and the image carries it beside the default engine, so the Qwen4 JSON names
+the image's own package rather than the feed's 0.1.74:
+
+```json
+ "exe": "/opt/strata/components/shapes/q4_lite/engine/0.1.75.0-linux-x86_64-cuda-cuda13/strata",
+ "lib_dirs": ["/opt/strata/components/shapes/q4_lite/engine/0.1.75.0-linux-x86_64-cuda-cuda13"],
+ "slot_save_path": "/k/sessions"
+```
+
+The engine version is part of Strata's fingerprint, so every host of a group
+runs the same image, and a group that moves from the feed's engine starts
+empty. Measured on the two RTX 5090 hosts (2026-12-05, group `qwen4-5090`,
+1 GbE between them): a 45,000-token session's replica is 640 MB (the KV of
+the 10 full-attention layers, the GatedDeltaNet state, PLE and tails); the
+spill host imported it and served the next turn with 44,996 of its 45,036
+prompt tokens from the copy, and publishes an import cost of 40 ms per 1000
+tokens, against 110 ms per 1000 for a cold read on an idle card and several
+times that beside other prefills.
+
 **The fork's image has the 0.2 layout** of the CUDA image (the table under
 [Strata](#strata-one-moe-family-across-several-cards)), with its own engine package: the JSON's `"exe"` is
-`/opt/strata/components/engine/0.1.51-linux-x86_64-cuda-cuda13/strata` on
-`v0.2.6-kvx1` and later (`0.1.48.1` on the older `v0.2.3.1-kvx1`), and `"lib_dirs"`
+`/opt/strata/components/engine/0.1.75.0-linux-x86_64-cuda-cuda13/strata` on
+`v0.2.28-kvx4` (`0.1.51` on `v0.2.6-kvx1` to `-kvx2`, `0.1.48.1` on the older `v0.2.3.1-kvx1`), and `"lib_dirs"`
 names that same directory (its `libcublas`, `libcudart` and
 `libstrata_kq`). forge-white (one RTX 5090) has served this way since
 v2.11.0-beta1, and forge-black beside it since 2026-10-25.
@@ -531,6 +565,217 @@ weights are read from. Size them at about 1 GB per 50k-token conversation
 each (`max_gib` bounds `kv_share.dir`, default 32). Mount the drive at the
 same path on every host of a group, so one JSON, and with it one
 `slot_save_path`, serves them all.
+
+## Qwen4-35B-A3B
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) is a sparse MoE:
+35B parameters with 3B active per token (256 experts, eight routed and one
+shared), a 20B n-gram embedding table, and a 1,048,576-token native context.
+Its 40 layers are 30 Gated DeltaNet and 10 sparse-attention (QSA) layers, so
+the KV cache is small: about 20 KB per token at f16, 5 GB for 262,144 tokens.
+The GGUF architecture is `qwen4exp`, the same as Qwen3.8-Flash-Next's, at a
+smaller shape. The unsloth `UD-Q4_K_XL` quant is 36.2 GB in two shards; the
+second shard is the n-gram table alone (10.7 GiB, IQ4_NL).
+
+| Engine | Runs it | How |
+|---|---|---|
+| `llamacpp` | yes, b12969 or later | the pin, b12973 |
+| `strata` | yes, since Strata 0.2.26 | the release's `q4_lite` engine: `/opt/strata/build-906-q4` (gfx906), the `q4_lite` shape package (CUDA) |
+| `freetoken` | no | not in a release (FreeToken PRs #980 and #981 are open) |
+| `vllm` | not in the pinned image | upstream publishes a separate `vllm/vllm-openai:qwen4` image |
+
+Thinking is on by default and has four levels, chosen per request with
+`reasoning_effort`: `off`, `low`, `high` and `xhigh`. Both engines take it and
+return the reasoning in `reasoning_content`; see
+[thinking-models.md](thinking-models.md#qwen4-35b-a3b).
+
+### Measured
+
+The UD-Q4_K_XL quant, one slot of 262,144 tokens unless a row says otherwise,
+2026-12-04. Long prompts are random words with one code in them at a random
+depth; no prompt repeated one the server had already read. Where two runs
+differed, the table gives both. Every one of them, up to
+255,903 tokens, was answered correctly on every engine and host. "Decode" is a
+free-text reply; a reply that copies from the prompt decodes faster under
+Strata's lookup drafting, marked "copy".
+
+| | llama.cpp, RTX 5090 | Strata, RTX 5090 | llama.cpp, 2x RTX 4090 | llama.cpp, 2x Radeon VII | Strata, 2x Radeon VII |
+|---|---:|---:|---:|---:|---:|
+| Decode tok/s, short prompt | 192 | **246** | 130 | 33 | 47 |
+| Read tok/s at 27k | **9,210** | 4,177–8,312 | 7,889 | 712 | 352–441 |
+| Read tok/s at 109k | **8,822** | 7,808 | 7,488 | 621 | 515 |
+| Read tok/s at 255k | **7,758** | 7,217 | 6,753 | 535 (at 213k) | 513 |
+| Time to first token at 255k | 33 s | 36 s | 38 s | 399 s (at 213k) | 500 s |
+| Decode tok/s after a 255k prompt | 109 | **358** (copy) | 85 | 20 (at 213k) | 66 (copy) |
+| VRAM | 30.3 GB | 30.0 GB | — | — | — |
+| Load | 10 s | 45 s | — | 14 min | 19 min |
+
+The Radeon VII loads read the weights from a USB disk. Hosts: the RTX 5090
+is 32 GB on an EPYC 7B12; the Radeon VIIs are a ten-card mining board with a 4-core EPYC 3151
+whose PCIe links are slow whatever `lspci` reports. llama.cpp is b12973 with
+`-fa on`, f16 KV and `--cache-ram 0`; on gfx906 it was built against ROCm
+7.14, the base both gfx906 images use since v2.14.0 (llama.cpp needs ROCm 6.3
+or newer since b12414). Strata is PR #7774 at
+bd90b8c with `--spec 2` (lookup drafting, no MTP layer), f16 KV on the 5090 and int8 KV on
+gfx906.
+
+More slots:
+
+- **llama.cpp, 2x RTX 4090:** two slots of 262,144 at f16 KV, or four at
+  `-ctk q8_0 -ctv q8_0`; four at f16 do not fit. Two short requests at once
+  decode 117 tok/s together, four 123. A slot reading a 120k prompt holds the
+  other slot's decode to about 18 tok/s while it reads.
+- **llama.cpp, RTX 5090:** one slot of 262,144 at f16. Two at q8_0 KV ran out
+  of memory at load.
+- **Strata, RTX 5090:** four slots of 262,144 at int8 KV, in 31.3 GB. Four short
+  requests decode 174 tok/s together. Strata reads one prompt at a time, so four
+  64k prompts arriving together are answered 16 to 40 s later.
+- **MTP under llama.cpp did not help:** with the MTP layer
+  (`--spec-type draft-mtp`, `--spec-draft-n-max` 2 or 3, one slot) a 4090 pair
+  decoded 103 to 105 tok/s against 130 without it.
+
+On the Radeon VIIs two cards per backend beat three: three read a 27k prompt
+at 447 to 454 tok/s whatever the batch size, two at 697 to 712, and which two
+cards made no difference. Moving the n-gram table onto a card
+(`-ot per_layer_token_embd=ROCm2`) changed nothing; llama.cpp keeps it in host
+memory by default and looks rows up there.
+
+**Which to run.** On a 32 GB NVIDIA card, Strata decodes fastest and fits four
+full-length slots; llama.cpp reads long prompts about 10% faster and loads in
+seconds. On gfx906, Strata decodes about 40% faster, reads a short prompt
+slower and a 250k one as fast, and loads somewhat slower.
+
+### Serving it with llama.cpp
+
+Point `path` at the first shard; llama.cpp finds the second beside it.
+
+```yaml
+- name: qwen4-35b-a3b
+  engine: llamacpp
+  path: /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+  gpus: [0]
+  context: 262144          # per slot
+  parallel: 1
+  args: ["--cache-ram", "0"]
+```
+
+### Serving it with Strata
+
+Strata loads it since 0.2.26, from a separate engine compiled for the model's
+shape (`-DSTRATA_GEOMETRY=q4_lite`; upstream ships it as the `strata-q4-lite`
+package). Both Strata images carry it beside the release engine, and the
+server, `/opt/strata/terminal`, is the same for every model:
+
+| | `viiwork-strata` (gfx906) | `viiwork-strata-cuda` |
+|---|---|---|
+| JSON `"exe"` | `/opt/strata/build-906-q4/strata` | `/opt/strata/components/shapes/q4_lite/engine/0.1.74-linux-x86_64-cuda-cuda13/strata` |
+| JSON `"lib_dirs"` | `[]` | that engine directory |
+
+A host in a kv_share group runs the fork's image instead, whose q4_lite engine
+is `0.1.75.0` and saves sessions ([Sharing sessions between
+hosts](#sharing-sessions-between-hosts-kv_share)).
+
+viiwork v2.14.0 built Niko1221/Strata#7774 into `/opt/strata-qwen4` for this;
+that tree is gone, and a JSON naming it must move to the paths above.
+
+The engine reads a prepared copy of the model. Make it once per model with the
+release's tools, run in the image from `/opt/strata/terminal/tools` (the
+gfx906 image's `python3`, or the CUDA image's
+`/opt/strata/terminal/python/bin/python3`):
+
+```sh
+python3 qwen4_split_gguf.py --gguf Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --out qwen4-trunk40.gguf
+python3 iq_pack.py --gguf qwen4-trunk40.gguf --out pack-trunk40 --compat-bf16
+python3 -c 'import sys, make_profile as m; m.N_LAYER = 40;
+sys.argv = ["make_profile.py", "--no-base", "--n-expert", "256",
+            "--out", "expert-profile-40.bin"]; m.main()'
+```
+
+The profile script's layer count is fixed at Flash-Next's 48, hence the
+override; the engine refuses a 48-layer profile at load ("is 48x256 but this
+model is 40x256"). A copy prepared with the PR's tools loads unchanged.
+
+The JSON (`models[].path`), for the gfx906 image:
+
+```json
+{
+ "exe": "/opt/strata/build-906-q4/strata",
+ "args": ["--pack", "/models/qwen4/pack-trunk40",
+          "--native", "/models/qwen4/qwen4-trunk40.gguf",
+          "--native-dense-gguf", "/models/qwen4/qwen4-trunk40.gguf",
+          "--ple-gguf", "/models/qwen4/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "--expert-profile", "/models/qwen4/expert-profile-40.bin",
+          "--expert-cache", "auto", "--mmap-experts",
+          "--prefill", "4096", "--spec", "2",
+          "--max-context", "262144", "--kv", "int8",
+          "--conversation-cache-mib", "4096",
+          "--vram-reserve-mib", "600", "--pcie-frac", "0"],
+ "cwd": "/opt/strata/terminal",
+ "tokenizer": "/models/qwen4/pack-trunk40/tokenizer",
+ "model_name": "qwen4-35b-a3b",
+ "parallel": 1,
+ "lib_dirs": []
+}
+```
+
+and the model:
+
+```yaml
+- name: qwen4-35b-a3b
+  engine: strata
+  path: /models/qwen4/strata-qwen4.json
+  gpus: [0, 1, 2, 3, 4, 5]
+  gpus_per_backend: 2       # three backends, one slot each (below)
+  context: 262144
+  parallel: 1
+  startup_timeout: 45m
+  env: {STRATA_ARENA_MMAP: "1"}
+  strata:
+    dir: /opt/strata/terminal
+```
+
+On the CUDA image the JSON's `"exe"` and `"lib_dirs"` are the table's, and the
+model's block adds `python: /opt/strata/terminal/python/bin/python3`, and
+`"parallel": 4` (with `models[].parallel: 4`) fits on a 32 GB card at int8 KV;
+`"--kv", "fp16"` gives one slot. `--pcie-frac 0` and `STRATA_ARENA_MMAP` are for
+AMD only. Slots are the
+JSON's `"parallel"`, which must equal `models[].parallel`; the node passes no
+slot count of its own.
+
+**Several backends on one host need `--mmap-experts`.** Without it each
+backend builds its own copy of the experts in host RAM: on gb3 (62 GB) one
+two-card backend held 22 GB of it after loading, and the second ran the host
+down to 4 GB free while it loaded. With it the experts are read from the GGUF
+in place, through the page cache all backends share (2 GB per backend after
+loading). The n-gram table (`--ple-gguf`, 11 GB) is locked in RAM and shared
+the same way. Each backend also parks conversations in host RAM, up to 8 GiB
+by default; `--conversation-cache-mib` caps it per backend.
+
+Served under nodes on 2026-12-05 (Strata 0.2.28, the files prepared with the
+PR's tools):
+
+- **RTX 5090** (forge-white and forge-black, the CUDA image, four slots of
+  262,144 at int8 KV, 31.4 GB): healthy about a minute after start; four
+  requests at once decode **356 tok/s** together, against 174–182 for the PR
+  build on the same card; a 169,782-token prompt is read at 9,000 tok/s and
+  its needle found, a 50,970-token one at 8,100 tok/s.
+- **Radeon VII pairs** (gb3, the gfx906 image): **one slot per backend.**
+  A request decodes 46–56 tok/s with every expert in VRAM. At two slots per
+  backend the experts fit only just (99.7% hit) and the batch path faulted a
+  card (`sq_intr`, queue preemption failed; the engine aborted and the card
+  stayed wedged until a cold power-off). At three and four slots the second
+  slot's KV pushes experts out of VRAM (97% hit); a missed expert runs on the
+  host CPU, and on gb3's four cores a request fell to 7–15 tok/s and a prompt
+  to about 90 tok/s. Each two-card backend took 10–15 minutes to load from a
+  USB disk, one at a time.
+
+What the engine needs that is easy to miss:
+
+- **`--spec 2` or more, `--native` and `--prefill`.** Without them the engine
+  refuses the pack and exits with status 2.
+- **The engine is compiled for one model shape**, so the `q4_lite` binary
+  serves Qwen4-35B-A3B only, and the release binary cannot.
 
 ## Models from viiwork-parrot
 

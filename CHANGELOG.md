@@ -1,5 +1,237 @@
 # Changelog
 
+## v2.18.0
+
+- **A hybrid can be a router** (`docs/hybrid.md`, "Routing: passthrough
+  steps"). A `passthrough: true` step ends the run by forwarding the
+  client's whole request (history, system prompt, tools, `stream`, every
+  parameter, the session key) to its model with only the name changed, and
+  relays the reply as that model wrote it, so its `model` field names the
+  model that answered. Fallback is the alias table's: point the step at an
+  alias with fallbacks, which moves only when no member serves the target.
+  `strip_words` removes routing keywords from the user's messages before the
+  forward, so the model never sees them.
+- **Sticky conversations** (`sticky:` in a rules file). A conversation keeps
+  the passthrough step its first turn took, so the routed model's host reuses
+  its KV cache: a pinned turn skips the program (no gate's latency) and goes
+  straight there. Its key is the client's `X-Session-Affinity` or
+  `X-Session-Id`, else a hash of its system prompt and first user message,
+  which a client's title or summary request does not share; the key goes on
+  as `X-Session-Affinity`, so the mesh keeps the conversation on one host
+  too. `unless` re-routes, `ttl` (1h) forgets an idle one, and the table
+  holds 4096 conversations in the backend's memory.
+- **Rules templates gain functions**: `contains`, `hasPrefix`, `hasSuffix`,
+  `lower`, `trim`, `firstWord`, `lastWord` (a keyword typed at either end of
+  a message, which a request quoting that message mid-text does not have)
+  and `has` (whether a step produced a result).
+- **Hybrid fixes.** `.Input` reads the text parts of an array-of-parts user
+  message, which it used to read as empty. A `stream: true` run that fails
+  before its first chunk answers with a real status (a 429/503 the node
+  retries) instead of an SSE error event on a 200.
+- **llama.cpp: the generated `--tensor-split` steps aside** when the operator
+  set one in `args` or asked for `--fit`: a build's `--fit` refuses to adjust
+  parameters the user has already fixed, and an operator's split is theirs.
+
+## v2.17.0
+
+- **Hybrid models: a rule program over the fleet** (v2.17, `docs/hybrid.md`).
+  A hybrid is a fake model in the spirit of an alias being a fake model that
+  is a link: one name clients call like any other model — `/v1/models`,
+  `viiwork top`, autodiscovery, aliases, the mesh — backed by a group of real
+  endpoints and a rule program written in the configuration. New engine
+  **`hybrid`**: the backend is a small Go process with no weights — the
+  node's own binary, as `viiwork hybrid-backend` — that runs an ordered rule
+  program over other models on the mesh and answers as one model. New engine
+  block-free; `models[].path` is the rules file, not weights (the `strata`
+  precedent), validated when the node loads and again when a backend starts,
+  so bad rules refuse the model up front. No GPUs, no VRAM: the backend runs
+  on the CPU, and `parallel` is the number of concurrent judgements. The
+  engine has no block of its own.
+  - **The first use case** is the scope-drift judgement: gate with a decision
+    model (~0.2 s), judge with a chat model only when the gate's probability
+    earns it, and answer from the gate alone when the judge is down.
+  - **The rules file** (`docs/hybrid.md`): ordered steps, each a call step
+    (`model:` a mesh model, chat or decision) or an answer step (`answer:` a
+    terminal template); `when` renders a Go template over `.Steps` and
+    `.Input` to a boolean and skips a step when false; per-step timeouts with
+    `on_timeout`/`on_error` jumps to a later step; `systemone: true` asks a
+    decision model a typed question (`POST /v1/systemone`, result `{p,
+    verdict}`), otherwise the step is a chat completion; `json_output` parses
+    a chat reply into the step result; the program must have at least one
+    terminal path, and a step may not name the hybrid itself (the loop guard
+    refuses it at load and at run).
+  - **The backend** binds 127.0.0.1 only, on the node-assigned loopback port,
+    and answers only to its own model's name; a request that finds no free
+    slot is refused with 429 (the node treats it like any backend's refusal);
+    `stream: true` passes the generating leg's SSE through and closes with
+    the answer step's text. A hybrid is a normal text model: published,
+    routable, aliasable, peer-forwarded like any other.
+  - The node publishes its own API URL to the engine environment as
+    `VIIWORK_SELF_API` once it has listened, and the engine refuses to launch
+    a hybrid backend without it — a backend that cannot reach the node would
+    fail at its first request, and the startup timeout is where an operator
+    would find out.
+
+## v2.16.0
+
+- **Decision models: `POST /v1/systemone`** (v2.16, `docs/systemone.md`).
+  A decision model answers typed questions about a JSON state with one JSON
+  document — llama.cpp's decision endpoint — and refuses text generation
+  outright. New engine **`systemone`**: it drives `llama-server` like
+  `llamacpp` (slots, pinning, probes), launches with `--slots` and the
+  decision prompt cache off, calls a backend ready only when the loaded
+  checkpoint reports `decisions` in its `output_modalities`, and gates the
+  binary at **llama.cpp b12973** per model at staging.
+  - **A modality, not a dialect.** The model publishes `modality:
+    "decision"` from launch (new engine capability `ModalityReporter`, so
+    the router knows while backends still load — a question during a cold
+    start queues, it is not refused), is kept out of `/v1/models`,
+    `/api.json` and `/v1/model/info`, and gets a "decision only" badge on
+    `/mesh` and no chat link. Chat naming it is 400 `model_modality`
+    pointing at `/v1/systemone`; a question naming a text model is 400 the
+    other way. `meshapi` gains `ModalityDecision` and the path constant;
+    no wire field changes.
+  - **Verbatim forwarding, shared dispatch.** The request travels the mesh
+    exactly as it arrived — there is no OpenAI translation to make — and
+    runs on the chat path's machinery: strict forward admission, origin
+    queue, refusal marks, counters, `?task=` tags, and prompt history
+    showing the state as the prompt and the answer document as the output.
+  - **Aliases may target decision models** (`ResolveDecision`); their
+    fallbacks must be decision-listed, so a question never falls back to a
+    text model. A decision request is offered only hosts that *say*
+    decision — absent is not evidence, as with the image answer — and a
+    full decision host is waited for, never traded for a text host of the
+    same name.
+
+## v2.15.1
+
+- **kv_share runs on Qwen4-35B-A3B.** The kv_share fork moves to Strata
+  v0.2.28 (`v0.2.28-kvx4` on janit/Strata, branch `kvx`) and builds the
+  Qwen4 shape engine from the patched tree (`build.sh v0.2.28 --shape
+  q4_lite`): upstream ships that engine only as the signed `strata-q4-lite`
+  package, which has no session endpoints, so a Qwen4 host on it shares
+  nothing. A kv_share host's Qwen4 JSON names the image's own engine,
+  `…/shapes/q4_lite/engine/0.1.75.0-linux-x86_64-cuda-cuda13`, and the engine
+  version is in Strata's fingerprint: move a group's hosts together, and start
+  a group that leaves the feed's engine empty. The fork's build also puts
+  install-RPATH flags on v0.2.28's cmake lines, whose binaries otherwise carry
+  the build machine's CUDA directory and fail packaging.
+- Measured on the two RTX 5090 hosts (group `qwen4-5090`, 1 GbE): a
+  45,000-token session's replica is 640 MB, the spill host served the next
+  turn with 44,996 of 45,036 prompt tokens from the imported copy, and its
+  published import cost is 40 ms per 1000 tokens. No viiwork code changed:
+  the node's kv_share is the one v2.11 shipped.
+
+## v2.15.0
+
+- **Claude Code works against the fleet: a node serves Anthropic's Messages
+  API on `/v1/messages`.** Point `ANTHROPIC_BASE_URL` (or qlaude) at any node
+  and name any model or alias the mesh serves. It is the second client API
+  dialect (contract C8), `internal/api/anthropic`: the node the client
+  reached translates the request into a chat completion and the reply back,
+  so routing, aliases, `?host=`/`?prefer=`, sessions, the queue and
+  forwarding are unchanged, members receive OpenAI, and a node of any
+  earlier version executes a forwarded request as before. Only the entry
+  node needs v2.15.0. Streaming gives Anthropic's events, tools and
+  `tool_choice` map to OpenAI functions, `thinking` turns reasoning on and
+  returns it as thinking blocks, usage reports cache reads as
+  `cache_read_input_tokens`, errors have Anthropic's shape, and a stream cut
+  short ends with an `error` event. Server tools, `cache_control` and
+  returned thinking blocks are dropped; `/v1/messages/count_tokens` is not
+  served. Tested with Claude Code 2.1.337 through qlaude (self-test and an
+  edit-and-run task) on Qwen4-35B-A3B. `docs/api-integration.md`.
+- **`internal/api`:** `ResponseTranslator`, which nothing called, is replaced
+  by `ResponseWrapper`, a writer the handler puts in front of the client
+  before anything is written. The OpenAI dialect does not implement it, and
+  the request-path benchmarks are unchanged.
+
+## v2.14.1
+
+- **The Strata pin is v0.2.28** (was v0.2.23; `STRATA_COMMIT` `e654c31`).
+  Nodes on the kv_share fork are not affected.
+  - **Qwen4-35B-A3B comes from the release.** Strata carries it since 0.2.26
+    as a separate engine compiled for the model's shape (`q4_lite`), so the
+    Niko1221/Strata#7774 tree of v2.14.0, `/opt/strata-qwen4`, and its pins
+    (`STRATA_QWEN4_REPO`, `STRATA_QWEN4_COMMIT`) are gone. **A Qwen4 model's
+    JSON and `strata.dir` must move:** on gfx906 the `"exe"` is
+    `/opt/strata/build-906-q4/strata` (the image builds the release checkout
+    a second time with `-DSTRATA_GEOMETRY=q4_lite`); on CUDA it is the
+    signed `strata-q4-lite` 0.1.74 package,
+    `/opt/strata/components/shapes/q4_lite/engine/0.1.74-linux-x86_64-cuda-cuda13/strata`,
+    with that directory in `"lib_dirs"`. Both use `strata.dir:
+    /opt/strata/terminal`, the release's server. A model copy prepared with
+    the PR's tools loads unchanged.
+  - **CUDA:** upstream had published no `0.2.28-cuda13` image, so
+    `STRATA_CUDA_IMAGE` is the local `strata-cuda-base:0.2.28` that
+    `scripts/build-strata-cuda-base.sh` makes. The Qwen engine is 0.1.73:
+    **a model on this image changes its JSON's `exe` and `lib_dirs` from
+    `…/engine/0.1.69-linux-x86_64-cuda-cuda13` to
+    `…/engine/0.1.73-linux-x86_64-cuda-cuda13`**. The script now puts the
+    feed's shape engines (hy4, inkling2, ling32, q4_lite) in the image as
+    upstream's own image has them, checks the q4_lite package against
+    `STRATA_CUDA_Q4_LITE_SHA256` beside `STRATA_CUDA_ENGINE_SHA256`, and asks
+    the feed for `cuda13` alone: listing every flavor stopped it, since
+    0.2.28's feed has no `rocm-igpu` package.
+  - **gfx906:** the patch, `docker/strata/gfx906-v0.2.28.patch`, adds
+    `cudaErrorInvalidValue` (for `gdn_chunk.cu`) to the three aliases it
+    carried, and includes the runtime in `kernels/kv_fp8.hpp`, whose
+    `__forceinline__` clang HIP does not define first as nvcc does; without
+    them neither engine compiles.
+  - **Served** on 2026-12-05: Qwen4-35B-A3B on two RTX 5090 (four slots of
+    262,144 each; four requests decode 356 tok/s together, twice the PR
+    build; a 169,782-token needle read at 9,000 tok/s) and on three pairs of
+    Radeon VIIs (one slot each, 46–56 tok/s). Several Strata backends on one
+    host need `--mmap-experts` (see docs/models.md); gfx906 backends need one
+    slot each, since the multi-slot path faulted a card.
+
+## v2.14.0
+
+- **Qwen4-35B-A3B** runs on two engines, at 262,144 tokens per slot and more.
+  Benchmarks, configs and the Strata preparation steps are in
+  [docs/models.md](docs/models.md#qwen4-35b-a3b); thinking levels in
+  [docs/thinking-models.md](docs/thinking-models.md#qwen4-35b-a3b). FreeToken
+  has no release that loads it, and the pinned vLLM image does not either.
+  - **llama.cpp:** the pin is **b12973** (was b12359, v1.0.0), the first build
+    whose `qwen4exp` reads Qwen4's shape (it needs b12969). Upstream publishes
+    CUDA and Vulkan images for it, so `LLAMA_CPP_IMAGE_BUILD` is the pin itself
+    (was b12375), and a Mac fetches the same build (`LLAMA_CPP_MACOS_SHA256`
+    changes with it). No `llama-server` flag was removed between the two builds;
+    the slot save file stays at version 4 and `GGML_TYPE_COUNT` at 44, so the
+    kv_share parser reads both (a replica has not been carried between them).
+  - **Strata:** no release loads it; Niko1221/Strata#7774 does. Both Strata
+    images build that PR, pinned by commit (`STRATA_QWEN4_REPO`,
+    `STRATA_QWEN4_COMMIT` in `docker/pins.env`; bd90b8c on
+    saatvik-viniak/Strata), into **`/opt/strata-qwen4`**, beside the release in
+    `/opt/strata`, with its own server: the release's server refuses Qwen4's
+    tokenizer. The engine is compiled for that model's shape alone
+    (`-DSTRATA_GEOMETRY=q4_lite`). On gfx906 the v0.2.23 patch applies to the PR
+    unchanged; the CUDA image compiles it for sm_86, 89 and 120 in a CUDA 13
+    stage and loads the release engine's CUDA libraries (`lib_dirs`). A Qwen4
+    model names `/opt/strata-qwen4/build-906/strata` (gfx906) or
+    `/opt/strata-qwen4/build/strata` (CUDA) as its JSON's `exe` and
+    `strata.dir: /opt/strata-qwen4/terminal`; every other model is unchanged.
+    The two pins and the tree go once a Strata release carries the model.
+    Both images served it under a node: the CUDA one on an RTX 5090 (four
+    262k slots, healthy in 45 s), the gfx906 one on two Radeon VIIs.
+  - **Measured** (one slot unless noted, every needle up to 255,903 tokens
+    found): on one RTX 5090, llama.cpp decodes 192 tok/s and reads 7,758 tok/s
+    at 255k, Strata 246 and 7,217, and Strata holds four 262k slots in 31 GB;
+    on two RTX 4090, llama.cpp 130 and 6,753, or four slots at q8_0 KV; on two
+    Radeon VIIs, llama.cpp 33 and 535 (at 213k), Strata 47 and 513.
+- **The gfx906 llama.cpp image (`viiwork`, `docker/Dockerfile.rocm`) moves to
+  ROCm 7.14**, from AMD's ROCm 6.2.4: llama.cpp refuses ROCm older than 6.3
+  since b12414 (#31617), and AMD's own images stopped carrying gfx906 after
+  6.2.4. The base is the community `mixa3607/rocm-gfx906:7.14-complete` that
+  `viiwork-strata` already sits on, by digest. Its pin is renamed
+  **`GFX906_ROCM_BASE`** (was `STRATA_ROCM_BASE`), and so is the build
+  argument of `docker/Dockerfile.strata`: a build that passes
+  `--build-arg STRATA_ROCM_BASE=…` must rename it. On Radeon VIIs, b12973 on
+  this base answered correctly with Qwen4-35B-A3B, Qwen3.8-27B Q6_K (20 tok/s
+  decode on two cards; the table in docs/models.md has about 15 for an older
+  build) and granite-4.2-8b (58 tok/s on one), tool calls included.
+  Upstream also dropped the FP8 version guard the Dockerfile's `sed` edits,
+  so that line now changes nothing; it is kept for an older pin.
+
 ## v2.13.2
 
 - **The Strata pin is v0.2.23** (was v0.2.18; `STRATA_COMMIT` `4560d03`).
