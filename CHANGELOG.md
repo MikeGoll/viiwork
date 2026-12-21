@@ -1,5 +1,76 @@
 # Changelog
 
+## v2.19.1
+
+- **FreeToken 0.2.5** (was 0.2.3) in `docker/Dockerfile.freetoken`, and in
+  `docker/compose.freetoken.yaml`, whose example still pinned 0.2.1. 0.2.5
+  compiles its JIT kernels with NVRTC into `~/.cache/freetoken/jit`, which
+  the compose file's `~/.cache/freetoken` volume already keeps, and its
+  kernel-cache wheel (`0.2.5+cu130`, matched by the build) now holds only
+  the ggml kernels of GGUF models. The image stays on a devel CUDA base:
+  those kernels without the wheel, and FlashInfer, still call nvcc. 0.2.4
+  and 0.2.5 add Qwen4-35B-A3B (HF, NVFP4 and GGUF, MTP and DFlash 2
+  drafts) and `--tp-size` across one host's GPUs. The image builds and
+  `ft --version` reports 0.2.5; no mesh node runs FreeToken, so it has not
+  served under this release.
+
+## v2.19.0
+
+- **A hybrid gate can choose among labels** (`choices:`, `docs/hybrid.md`).
+  A systemone step with `choices` in place of `criteria` asks the decision
+  model one `choice` question, and templates read
+  `.Steps.<gate>.choice`, `probabilities` and `confidence`. routing-coder
+  can grade a task easy, medium or hard in one call of about a second
+  instead of asking "hard?" and then "easy?". Replayed over 76 Claude Code
+  openings, the choice sent read-only research subagents to easy, build
+  and pull-request steps to hard, and a bare "hello" to medium, which the
+  two yes/no gates had called easy. The routing line logs a choice as
+  `gate=hard(0.62)`.
+
+## v2.18.3
+
+- **A hybrid gate can grade the message that opened the conversation**
+  (`input: '{{ .First }}'`, `docs/hybrid.md`). A step's `input` is a template
+  rendered in place of the last user message, and `.First` is the
+  conversation's first user message. Without it, a re-grade after a pin
+  expired or the backend restarted judged whatever came last, which in a
+  coding agent's session is usually a tool's result, and moved a session to
+  the easy tier. routing-coder grades both gates this way.
+
+## v2.18.2
+
+- **A hybrid gate can cap its input** (`max_input_chars`, `docs/hybrid.md`).
+  A longer input keeps its first quarter and last three quarters of the cap,
+  with a marker naming how much was left out, so a decision model with a
+  fixed batch still sees the ask at either end of a long pasted turn. Clef's
+  4096-token batch refused a turn of 8,804 tokens, and the gate's error path
+  sent it to medium ungraded; routing-coder now caps both gates at 10,000
+  characters (Go source fits to about 13,000; dense data runs about one
+  character a token and can still overflow).
+- **A gate that was asked and failed is logged as `<gate>=error`**, not as
+  "no gate asked".
+- **The gfx906 Strata image builds on 0.2.29.** Its patch adds
+  `STRATA_HIP_GFX906` to six CUDA-only guards of 0.2.29's grouped-batch path
+  (`session.cpp`, `verify.cpp`), whose kernels the HIP build does not compile,
+  so the engine failed to link.
+
+## v2.18.1
+
+- **Strata 0.2.29** (`STRATA_VERSION`, commit `3f72fa2`): Qwen's updated MTP
+  draft layer for Qwen4-35B-A3B (about 7-10% faster decode, answers
+  unchanged), opt-in DFlash2 drafting on NVIDIA, the q4_lite engine at
+  0.1.77, and the fix for answers left inside the thinking after a code
+  fence. The CUDA image sits on upstream's `0.2.29-cuda13` by digest again.
+- **The gfx906 Strata image carries kv-export.** `docker/Dockerfile.strata`
+  applies the kv_share overlay's patch (janit/Strata, branch `kvx`, pinned by
+  commit and sha256 as `STRATA_KVX_COMMIT` / `STRATA_KVX_PATCH_SHA256`) to
+  both engines it builds, so a gfx906 backend can save and import sessions.
+  The CUDA kvx image for kv_share groups is the overlay's own build,
+  `v0.2.29-kvx5`. Two more HIP aliases for gfx906 (`cudaMemset2DAsync`,
+  `cudaDevAttrIntegrated`).
+- **Hybrid passthrough waits for a busy model, and fails loudly when one is gone** (`docs/hybrid.md`). `wait:` keeps asking a full model, and `on_busy:` names the later passthrough step that takes that one turn once the wait runs out (the sticky pin stays). `availability.fail_after` refuses with a 500 (`model_unavailable`, naming the step and model) once a model a step calls has had no host serving it that long, an alias judged by its own target, instead of falling back unnoticed. Every routing decision is one line in the node's log.
+- **Automatic `--threads` counts physical cores, not hardware threads** (llamacpp and systemone engines). llama.cpp's CPU work is bound by memory bandwidth, so a second thread per core adds nothing, and its threads synchronise on every op, so one thread delayed by other work stalls them all. On grizzly (64-core EPYC 7742, GLM-5.3-Flash with experts in host RAM) the old default of `--threads 128` gave 0.9–2.6 tok/s decode; 48 threads gave 12–13 tok/s. New `hostinfo.PhysicalCPUs` counts the distinct cores among the CPUs the process may use, from sysfs; where it can't (e.g. macOS) the old CPU count is kept. An explicit `llamacpp.threads` or `-t`/`--threads` in args still wins.
+
 ## v2.18.0
 
 - **A hybrid can be a router** (`docs/hybrid.md`, "Routing: passthrough

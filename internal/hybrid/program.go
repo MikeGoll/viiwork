@@ -41,7 +41,9 @@ type StepTiming struct {
 }
 
 // StepResult is one step's contribution to .Steps. A systemone step carries
-// P and Verdict; a chat step carries Text, and JSON when json_output parsed.
+// P and Verdict, or for a choices step Choice, Probabilities, Confidence and
+// P (the chosen label's probability); a chat step carries Text, and JSON
+// when json_output parsed.
 //
 // The fields carry yaml tags so a template can index them as maps: the
 // frozen template shape is {{ index .Steps "gate" "p" }}, which needs the
@@ -51,11 +53,24 @@ type StepResult struct {
 	P       float64        `yaml:"p"`
 	Verdict bool           `yaml:"verdict"`
 	JSON    map[string]any `yaml:"json,omitempty"`
+	// Choice is the label a choices step picked; empty for any other step.
+	Choice        string             `yaml:"choice,omitempty"`
+	Probabilities map[string]float64 `yaml:"probabilities,omitempty"`
+	Confidence    float64            `yaml:"confidence,omitempty"`
 }
 
 // Map is the map view of a step result, the shape .Steps holds for the
 // templates.
 func (r StepResult) Map() map[string]any {
+	if r.Choice != "" {
+		// No verdict: a choice is not a yes/no, and a when that reads one
+		// gets nil, which no comparison accepts, rather than a false that
+		// would pass for an answer.
+		return map[string]any{
+			"text": r.Text, "p": r.P, "choice": r.Choice,
+			"probabilities": r.Probabilities, "confidence": r.Confidence,
+		}
+	}
 	m := map[string]any{"text": r.Text, "p": r.P, "verdict": r.Verdict}
 	if r.JSON != nil {
 		m["json"] = r.JSON
@@ -70,7 +85,10 @@ type CallRequest struct {
 	Input     string
 	Question  string
 	Criteria  map[string]string
-	Prompt    string
+	// Choices, when set, asks a choice question in place of Criteria's
+	// yes/no.
+	Choices map[string]string
+	Prompt  string
 	// Temperature is the chat step's, passed through.
 	Temperature float64
 }
@@ -79,6 +97,10 @@ type CallRequest struct {
 type CallResult struct {
 	Text string
 	P    float64
+	// Choice, Probabilities and Confidence answer a choice question.
+	Choice        string
+	Probabilities map[string]float64
+	Confidence    float64
 }
 
 // Caller is the seam between the program and the mesh: one method per leg,
@@ -109,7 +131,11 @@ func Run(ctx context.Context, rules *Rules, caller Caller, self, input string, o
 			return Result{}, fmt.Errorf("step %q: model %q is the hybrid model itself: a step may not call the program that runs it", s.Name, self)
 		}
 	}
-	data := templateData{Input: input, Steps: map[string]map[string]any{}}
+	first := cfg.first
+	if first == "" {
+		first = input
+	}
+	data := templateData{Input: input, First: first, Steps: map[string]map[string]any{}}
 	res := Result{Steps: data.Steps}
 
 	// The walk: i is the next step, jump overrides it. lastCall is the most
@@ -189,6 +215,7 @@ func Run(ctx context.Context, rules *Rules, caller Caller, self, input string, o
 // stream:true request — the client sees the generating model's chunks as
 // they arrive).
 type runConfig struct {
+	first      string
 	streamStep string
 	sink       func(chunk []byte)
 }
@@ -199,6 +226,12 @@ type RunOption func(*runConfig)
 // WithStreamStep names the step whose reply streams through sink: the
 // backend sets it to the last chat call step when the client asked for
 // stream:true, and passes a sink that writes SSE chunks to the client.
+// WithFirst gives the run the conversation's first user message, which
+// templates read as .First.
+func WithFirst(first string) RunOption {
+	return func(c *runConfig) { c.first = first }
+}
+
 func WithStreamStep(step string, sink func(chunk []byte)) RunOption {
 	return func(c *runConfig) { c.streamStep, c.sink = step, sink }
 }
@@ -222,9 +255,21 @@ func callStep(ctx context.Context, caller Caller, s *Step, data templateData, cf
 		}
 		prompt = sb.String()
 	}
+	input := data.Input
+	if s.Input != "" {
+		tmpl, err := template.New("input").Funcs(templateFuncs).Parse(s.Input)
+		if err != nil {
+			return StepResult{}, fmt.Errorf("step %q: input: %w", s.Name, err)
+		}
+		var sb strings.Builder
+		if err := tmpl.Execute(&sb, data); err != nil {
+			return StepResult{}, fmt.Errorf("step %q: input: %w", s.Name, err)
+		}
+		input = sb.String()
+	}
 	req := CallRequest{
-		SystemOne: s.SystemOne, Model: s.Model, Input: data.Input,
-		Question: s.Question, Criteria: s.Criteria, Prompt: prompt,
+		SystemOne: s.SystemOne, Model: s.Model, Input: clipInput(input, s.MaxInputChars),
+		Question: s.Question, Criteria: s.Criteria, Choices: s.Choices, Prompt: prompt,
 		Temperature: s.Temperature,
 	}
 	var (
@@ -238,6 +283,12 @@ func callStep(ctx context.Context, caller Caller, s *Step, data templateData, cf
 	}
 	if err != nil {
 		return StepResult{}, err
+	}
+	if s.SystemOne && len(s.Choices) > 0 {
+		return StepResult{
+			P: out.Probabilities[out.Choice], Choice: out.Choice,
+			Probabilities: out.Probabilities, Confidence: out.Confidence,
+		}, nil
 	}
 	if s.SystemOne {
 		threshold := s.Threshold
@@ -257,6 +308,9 @@ func callStep(ctx context.Context, caller Caller, s *Step, data templateData, cf
 
 type templateData struct {
 	Input string
+	// First is the conversation's first user message (the last one when the
+	// caller does not say, as on a single-message request).
+	First string
 	Steps map[string]map[string]any
 }
 
@@ -281,3 +335,21 @@ func isTimeout(err error) bool {
 // errorsIs is errors.Is, kept as a one-line seam so the timeout check reads
 // as the walker's own vocabulary.
 func errorsIs(err, target error) bool { return errors.Is(err, target) }
+
+// clipInput keeps an input within max characters (runes, so a multi-byte
+// character is never split): the first quarter and the last three quarters
+// of the budget, joined by a marker that says how much was left out. The
+// end gets more because a long turn is usually pasted material followed by
+// the ask. A max of 0, or an input within it, is returned as it is.
+func clipInput(input string, max int) string {
+	if max <= 0 {
+		return input
+	}
+	r := []rune(input)
+	if len(r) <= max {
+		return input
+	}
+	head := max / 4
+	tail := max - head
+	return string(r[:head]) + fmt.Sprintf("\n[... %d characters left out ...]\n", len(r)-head-tail) + string(r[len(r)-tail:])
+}
