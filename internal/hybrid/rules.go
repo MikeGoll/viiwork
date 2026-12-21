@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"text/template"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -29,6 +30,12 @@ type Rules struct {
 	// conversation's KV cache: later turns are forwarded there without
 	// running the program, until the entry idles out or Unless renders true.
 	Sticky *Sticky
+	// FailAfter, when set, is how long a model a step calls may be
+	// unavailable (no host serving it, an alias's own target included)
+	// before the requests that need it are refused with a 500 naming it,
+	// instead of going on through on_error jumps or an alias's fallback
+	// unnoticed. 0 never refuses.
+	FailAfter time.Duration
 }
 
 // Step is one entry of steps[]. A step is either a call step (Model set)
@@ -43,6 +50,11 @@ type Step struct {
 	// Question and Criteria are the decision leg's typed question.
 	Question string
 	Criteria map[string]string
+	// Choices, set in place of Criteria, makes the decision a choice among
+	// its labels (each mapped to what it means): one call picks one, and
+	// the result is {choice, probabilities, confidence, p}, p being the
+	// chosen label's probability. Threshold does not apply.
+	Choices map[string]string
 	// Prompt is the chat leg's prompt template, over .Input and .Steps.
 	Prompt string
 	// Temperature is passed through on the chat leg.
@@ -70,6 +82,29 @@ type Step struct {
 	// passthrough forward: routing keywords are for the router, and a model
 	// that sees one may answer about it instead of the question.
 	StripWords []string
+	// Wait is how long a passthrough step keeps asking while its model is
+	// busy: a refusal before the first byte (429/503: every slot full, the
+	// node's queue budget spent) is retried until Wait has passed. 0 asks
+	// once. A forward already answering is never cut by it.
+	Wait time.Duration
+	// OnBusy names a later passthrough step that takes the request when the
+	// model is still busy after Wait. Empty relays the refusal. The sticky
+	// pin stays on this step, so the conversation's next turn asks this
+	// step's model first again.
+	OnBusy string
+	// MaxInputChars caps the input a gate or chat step sends: a longer one
+	// keeps its first quarter and last three quarters of the cap, with a
+	// marker naming what was left out, so a decision model with a fixed
+	// batch still sees the ask (usually at an end) of a long pasted turn.
+	// 0 sends it whole.
+	MaxInputChars int
+	// Input, when set, is a template rendered with the run's data whose
+	// result the step sends in place of the last user message: '{{ .First }}'
+	// grades a conversation by the message that opened it, so a re-grade
+	// (after a pin expired or the backend restarted) does not judge a turn
+	// that is only a tool's result. A gate or chat step only; max_input_chars
+	// applies to the rendered text.
+	Input string
 }
 
 // IsCall reports whether the step reaches a model.
@@ -113,8 +148,13 @@ func readRules(path string) ([]byte, error) {
 // loose (duration, optional number) stay strings or pointers so the error
 // can name the key the operator wrote.
 type rawRules struct {
-	Steps  []rawStep  `yaml:"steps"`
-	Sticky *rawSticky `yaml:"sticky"`
+	Steps        []rawStep        `yaml:"steps"`
+	Sticky       *rawSticky       `yaml:"sticky"`
+	Availability *rawAvailability `yaml:"availability"`
+}
+
+type rawAvailability struct {
+	FailAfter string `yaml:"fail_after"`
 }
 
 type rawSticky struct {
@@ -136,22 +176,27 @@ type Sticky struct {
 const DefaultStickyTTL = time.Hour
 
 type rawStep struct {
-	Name        string
-	Model       string
-	SystemOne   bool
-	Question    string
-	Criteria    map[string]string
-	Prompt      string
-	Temperature *float64
-	JSONOutput  bool `yaml:"json_output"`
-	Threshold   *float64
-	When        string
-	Timeout     string
-	OnTimeout   string `yaml:"on_timeout"`
-	OnError     string `yaml:"on_error"`
-	Answer      string
-	Passthrough bool
-	StripWords  []string `yaml:"strip_words"`
+	Name          string
+	Model         string
+	SystemOne     bool
+	Question      string
+	Criteria      map[string]string
+	Choices       map[string]string
+	Prompt        string
+	Temperature   *float64
+	JSONOutput    bool `yaml:"json_output"`
+	Threshold     *float64
+	When          string
+	Timeout       string
+	OnTimeout     string `yaml:"on_timeout"`
+	OnError       string `yaml:"on_error"`
+	Answer        string
+	Passthrough   bool
+	StripWords    []string `yaml:"strip_words"`
+	Wait          string
+	OnBusy        string `yaml:"on_busy"`
+	MaxInputChars int    `yaml:"max_input_chars"`
+	Input         string
 }
 
 // Parse decodes a rules document strictly and validates it. Self is the
@@ -171,15 +216,19 @@ func Parse(raw []byte, self string) (*Rules, error) {
 	for i, rs := range doc.Steps {
 		s := Step{
 			Name: rs.Name, Model: rs.Model, SystemOne: rs.SystemOne,
-			Question: rs.Question, Criteria: rs.Criteria, Prompt: rs.Prompt,
+			Question: rs.Question, Criteria: rs.Criteria, Choices: rs.Choices, Prompt: rs.Prompt,
 			JSONOutput: rs.JSONOutput, When: rs.When,
 			OnTimeout: rs.OnTimeout, OnError: rs.OnError, Answer: rs.Answer,
 			Passthrough: rs.Passthrough, StripWords: rs.StripWords,
+			OnBusy: rs.OnBusy, MaxInputChars: rs.MaxInputChars, Input: rs.Input,
 		}
 		if rs.Temperature != nil {
 			s.Temperature = *rs.Temperature
 		}
 		s.Threshold = DefaultThreshold
+		if rs.Threshold != nil && len(rs.Choices) > 0 {
+			return nil, fmt.Errorf("steps[%d].threshold: a choices step picks a label, it has no verdict to cut (compare its probabilities in a when instead)", i)
+		}
 		if rs.Threshold != nil {
 			s.Threshold = *rs.Threshold
 		}
@@ -189,6 +238,13 @@ func Parse(raw []byte, self string) (*Rules, error) {
 				return nil, fmt.Errorf("steps[%d].timeout %q: %w", i, rs.Timeout, err)
 			}
 			s.Timeout = d
+		}
+		if rs.Wait != "" {
+			d, err := time.ParseDuration(rs.Wait)
+			if err != nil {
+				return nil, fmt.Errorf("steps[%d].wait %q: %w", i, rs.Wait, err)
+			}
+			s.Wait = d
 		}
 		r.Steps[i] = s
 	}
@@ -202,6 +258,13 @@ func Parse(raw []byte, self string) (*Rules, error) {
 			st.TTL = d
 		}
 		r.Sticky = st
+	}
+	if a := doc.Availability; a != nil && a.FailAfter != "" {
+		d, err := time.ParseDuration(a.FailAfter)
+		if err != nil {
+			return nil, fmt.Errorf("availability.fail_after %q: %w", a.FailAfter, err)
+		}
+		r.FailAfter = d
 	}
 	if err := r.Validate(self); err != nil {
 		return nil, err
@@ -257,11 +320,24 @@ func (r *Rules) Validate(self string) error {
 					return fmt.Errorf("%s: on_timeout and on_error do not apply to a passthrough step (it ends the run; for a fallback model, call an alias with fallbacks)", p)
 				}
 			} else if s.SystemOne {
-				if s.Question == "" {
-					return fmt.Errorf("%s: a systemone step needs question and criteria", p)
+				switch {
+				case s.Question == "":
+					return fmt.Errorf("%s: a systemone step needs question and criteria (or choices)", p)
+				case len(s.Criteria) > 0 && len(s.Choices) > 0:
+					return fmt.Errorf("%s: set criteria (a yes/no question) or choices (pick one label), not both", p)
+				case len(s.Criteria) == 0 && len(s.Choices) == 0:
+					return fmt.Errorf("%s: a systemone step needs question and criteria (or choices)", p)
 				}
-				if len(s.Criteria) == 0 {
-					return fmt.Errorf("%s: a systemone step needs question and criteria", p)
+				if len(s.Choices) == 1 {
+					return fmt.Errorf("%s.choices: at least two labels are needed to choose between", p)
+				}
+				for label, meaning := range s.Choices {
+					if strings.TrimSpace(label) == "" || strings.ContainsAny(label, " \t\n") {
+						return fmt.Errorf("%s.choices: label %q must be non-empty and contain no whitespace", p, label)
+					}
+					if strings.TrimSpace(meaning) == "" {
+						return fmt.Errorf("%s.choices.%s: say what the label means; the model chooses by it", p, label)
+					}
 				}
 			} else if s.Prompt == "" {
 				return fmt.Errorf("%s: a chat step needs prompt", p)
@@ -272,6 +348,32 @@ func (r *Rules) Validate(self string) error {
 			if s.Timeout < 0 {
 				return fmt.Errorf("%s.timeout must be >= 0", p)
 			}
+		}
+		if len(s.Choices) > 0 && (!s.SystemOne || s.Passthrough) {
+			return fmt.Errorf("%s.choices applies only to a systemone step", p)
+		}
+		if s.Input != "" {
+			if s.Passthrough || !s.IsCall() {
+				return fmt.Errorf("%s.input applies only to a gate or chat step (a passthrough step sends the client's request as it is)", p)
+			}
+			if _, err := template.New("input").Funcs(templateFuncs).Parse(s.Input); err != nil {
+				return fmt.Errorf("%s.input: %w", p, err)
+			}
+		}
+		if s.MaxInputChars < 0 {
+			return fmt.Errorf("%s.max_input_chars must be >= 0", p)
+		}
+		if s.MaxInputChars > 0 && (s.Passthrough || !s.IsCall()) {
+			return fmt.Errorf("%s.max_input_chars applies only to a gate or chat step (a passthrough step sends the client's request as it is)", p)
+		}
+		if s.MaxInputChars > 0 && s.MaxInputChars < 200 {
+			return fmt.Errorf("%s.max_input_chars %d is below 200, too little to judge by", p, s.MaxInputChars)
+		}
+		if s.Wait < 0 {
+			return fmt.Errorf("%s.wait must be >= 0", p)
+		}
+		if (s.Wait > 0 || s.OnBusy != "") && !s.Passthrough {
+			return fmt.Errorf("%s: wait and on_busy apply only to a passthrough step (a gate or chat leg has timeout and on_timeout)", p)
 		}
 		if len(s.StripWords) > 0 && !s.Passthrough {
 			return fmt.Errorf("%s.strip_words: only a passthrough step forwards the client's messages", p)
@@ -305,6 +407,22 @@ func (r *Rules) Validate(self string) error {
 				return fmt.Errorf("%s.%s %q must name a later step (steps[%d] is not)", p, jump.key, jump.to, j)
 			}
 		}
+		// on_busy hands the client's request on, so its target must forward
+		// it too; later-only, like the jumps, so a chain of them ends.
+		if s.OnBusy != "" {
+			j, ok := seen[s.OnBusy]
+			switch {
+			case !ok:
+				return fmt.Errorf("%s.on_busy %q names no step", p, s.OnBusy)
+			case j <= i:
+				return fmt.Errorf("%s.on_busy %q must name a later step (steps[%d] is not)", p, s.OnBusy, j)
+			case !r.Steps[j].Passthrough:
+				return fmt.Errorf("%s.on_busy %q must name a passthrough step (it takes the client's whole request)", p, s.OnBusy)
+			}
+		}
+	}
+	if r.FailAfter < 0 {
+		return fmt.Errorf("availability.fail_after must be >= 0")
 	}
 	if st := r.Sticky; st != nil {
 		if st.TTL <= 0 {
