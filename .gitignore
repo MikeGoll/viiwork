@@ -21,3 +21,4 @@ configs/viiwork.qwen36-pair-gpu56.yaml
 .gocache/
 .gomodcache/
 dist/
+.DS_Store
