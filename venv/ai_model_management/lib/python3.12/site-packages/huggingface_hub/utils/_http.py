@@ -503,6 +503,7 @@ def _http_backoff_base(
         # Fetched on each attempt: a previous attempt may have closed the shared client (see `close_session` below),
         # and closed `httpx2.Client` objects cannot be reused.
         client = get_session()
+        response_yielded = False
         try:
             # If `data` is used and is a file object (or any IO), set back cursor to
             # initial position.
@@ -540,15 +541,19 @@ def _http_backoff_base(
             if stream:
                 with client.stream(method=method, url=url, **kwargs) as response:
                     if not _should_retry(response):
+                        response_yielded = True
                         yield response
                         return
             else:
                 response = client.request(method=method, url=url, **kwargs)
                 if not _should_retry(response):
+                    response_yielded = True
                     yield response
                     return
 
         except retry_on_exceptions as err:
+            if response_yielded:
+                raise
             logger.warning(f"'{err}' thrown while requesting {method} {url}")
 
             if isinstance(err, httpx2.ConnectError):
@@ -742,6 +747,8 @@ def _httpx2_follow_hub_redirects_with_backoff(
 
     Redirects to the same host or another Hub host are followed. Redirects to any other host (CDN, storage
     bucket) are not: the file metadata is on the redirect response itself and the auth header must not leave the Hub.
+    A redirect that already describes the linked file (`X-Linked-Etag`) is not followed either, even to a Hub host
+    (e.g. the Hub's S3 proxy for internal callers): its target serves the file content, not its metadata.
 
     A backoff mechanism retries the HTTP call on errors (429, 5xx, timeout, network errors).
 
@@ -774,10 +781,14 @@ def _httpx2_follow_hub_redirects_with_backoff(
         if not response.has_redirect_location:
             return response
 
+        if constants.HUGGINGFACE_HEADER_X_LINKED_ETAG in response.headers:
+            # This response already carries the file metadata => stop here.
+            return response
+
         target = urljoin(url, response.headers["Location"])
         if not _is_same_or_hub_host(url, target):
-            # Redirect to a CDN or storage host (signed URL): the file metadata is carried by this very response,
-            # and the authorization header must not be forwarded off the Hub => stop here.
+            # Redirect to a CDN or storage host (signed URL): the authorization header must not be forwarded off the
+            # Hub => stop here.
             return response
 
         url = target

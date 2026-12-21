@@ -20,10 +20,10 @@ gpu:
   power_limit_watts: 220
 
 models:
-  - name: Qwen4-35B-A3B
+  - name: Muse-Glimmer-1.5-30B-UD-Q4_K_XL
     engine: llamacpp
     # Split GGUF: point at shard 1; shard 2 must sit in the same directory.
-    path: models/Qwen4-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+    path: models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
     # Previous model:
     # path: /models/Qwen3.8-27B-UD-Q8_K_XL.gguf
     gpus: [0, 1]
@@ -39,60 +39,39 @@ models:
       # ---- Qwen4 coding-agent configuration ----
       # No --context-shift: an agent should get a clean "context full" and
       # compact, not have old turns silently dropped.
-      "--jinja",                        # required for tool calling
-      "--reasoning-format", "deepseek", # reasoning in reasoning_content
-      "--reasoning-budget", "16384",
-      "--n-predict", "32768",           # whole-file writes / big diffs
-      "--fit", "off",
-      "--flash-attn", "auto",
-      "--batch-size", "2048",
-      "--ubatch-size", "512",
-      "--no-mmap",                      # the node passes this as --load-mode none on new builds
-      "--tensor-split", "1,1,1",
-      "--cache-type-k", "f16",          # KV is cheap on this model; keep full precision
-      "--cache-type-v", "f16",
-      "--temperature", "1.0",           # check the Qwen4 model card's coding/thinking values
-      "--top-p", "0.95",
-      "--top-k", "20",
-      "--min-p", "0.0",
-      "--repeat-penalty", "1.0",
-      "--presence_penalty", "0.0",
-      # --------------------------------
-      # ---- Qwen 3.8 Configuration ----
-      #"--jinja",
-      #"--reasoning-format", "deepseek",
-      #"--reasoning-budget", "4096",
-      #"--n-predict", "16384",
+      #"--jinja",                        # required for tool calling
+      #"--reasoning-format", "deepseek", # reasoning in reasoning_content
+      #"--reasoning-budget", "16384",
+      #"--n-predict", "32768",           # whole-file writes / big diffs
+      #"--fit", "off",
       #"--flash-attn", "auto",
       #"--batch-size", "2048",
       #"--ubatch-size", "512",
-      #"--no-mmap",
+      #"--no-mmap",                      # the node passes this as --load-mode none on new builds
       #"--tensor-split", "1,1,1",
-      #"--cache-type-k", "q8_0",
-      #"--cache-type-v", "q8_0",
-      #"--temperature", "1.0",
+      #"--cache-type-k", "f16",          # KV is cheap on this model; keep full precision
+      #"--cache-type-v", "f16",
+      #"--temperature", "1.0",           # check the Qwen4 model card's coding/thinking values
       #"--top-p", "0.95",
       #"--top-k", "20",
       #"--min-p", "0.0",
       #"--repeat-penalty", "1.0",
       #"--presence_penalty", "0.0",
-      ##"--context-shift",
       # --------------------------------
       # ---- Muse Glimmer 1.5 configuration ----
-      #"--jinja",                        # chat template: tool calling + reasoning_effort
-      #"--flash-attn", "on",
-      #"--batch-size", "512",
-      #"--ubatch-size", "512",
-      #"--no-mmap",                      # node passes --load-mode none on b12973
-      #"--tensor-split", "1,1",
-      #"--cache-type-k", "f16",          # KV is cheap on this model (GQA 16:1, SWA)
-      #"--cache-type-v", "f16",
-      #"--temperature", "1.0",           # Meta's recommended values
-      #"--top-p", "0.95",
-      #"--top-k", "64",
-      #"--repeat-penalty", "1.0",
-      #"--n-predict", "32768",           # agentic coding: whole-file writes / big diffs
-      # No --context-shift: agent policy — a clean "context full" beats silent drops.
+      "--jinja",                        # chat template: tool calling + reasoning_effort
+      "--flash-attn", "on",
+      "--batch-size", "512",
+      "--ubatch-size", "512",
+      "--no-mmap",                      # node passes --load-mode none on b12973
+      "--tensor-split", "1,1",
+      "--cache-type-k", "f16",          # KV is cheap on this model (GQA 16:1, SWA)
+      "--cache-type-v", "f16",
+      "--temperature", "1.0",           # Meta's recommended values
+      "--top-p", "0.95",
+      "--top-k", "64",
+      "--repeat-penalty", "1.0",
+      "--n-predict", "32768",           # agentic coding: whole-file writes / big diffs
     ]
 
 health:
